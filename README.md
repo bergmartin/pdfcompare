@@ -49,6 +49,26 @@ Common options:
 - `1`: Comparison succeeded, but one or more pages exceed `--max-diff-ratio` (or pages were inserted/deleted beyond tolerance).
 - `2`: Invalid CLI arguments, missing/unreadable/corrupt PDF, missing/mismatched native PDFium library, or runtime failure.
 
+## Prebuilt Releases (`arm64` & `x64`)
+
+Tagging a version (e.g. `v0.1.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds, tests, packages, and publishes release archives plus `SHA256SUMS.txt` for both `x64` and `arm64` architectures:
+
+| Platform | Target Triple | Archive |
+|---|---|---|
+| Linux `x64` | `x86_64-unknown-linux-gnu` | `pdf-diff-ci-<tag>-linux-x64.tar.gz` |
+| Linux `arm64` | `aarch64-unknown-linux-gnu` | `pdf-diff-ci-<tag>-linux-arm64.tar.gz` |
+| macOS `x64` | `x86_64-apple-darwin` | `pdf-diff-ci-<tag>-macos-x64.tar.gz` |
+| macOS `arm64` | `aarch64-apple-darwin` | `pdf-diff-ci-<tag>-macos-arm64.tar.gz` |
+| Windows `x64` | `x86_64-pc-windows-msvc` | `pdf-diff-ci-<tag>-windows-x64.zip` |
+| Windows `arm64` | `aarch64-pc-windows-msvc` | `pdf-diff-ci-<tag>-windows-arm64.zip` |
+
+- **Publish a release**:
+  ```bash
+  git tag v0.1.0
+  git push origin v0.1.0
+  ```
+- **Dry-run build verification**: Trigger the **Release** workflow via `workflow_dispatch` in GitHub Actions to compile, test, and upload all 6 platform archives as workflow artifacts without creating a GitHub Release.
+
 ## Building & Running on Linux / Windows CI Runners
 
 ### 1. Default Pure-Rust Build (`pdf_oxide`, Recommended for CI)
