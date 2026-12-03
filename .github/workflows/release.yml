@@ -34,18 +34,6 @@ jobs:
             archive_ext: tar.gz
             bin_ext: ''
             run_tests: true
-          - asset_arch: macos-x64
-            target: x86_64-apple-darwin
-            os: macos-latest
-            archive_ext: tar.gz
-            bin_ext: ''
-            run_tests: false
-          - asset_arch: macos-arm64
-            target: aarch64-apple-darwin
-            os: macos-latest
-            archive_ext: tar.gz
-            bin_ext: ''
-            run_tests: true
           - asset_arch: windows-x64
             target: x86_64-pc-windows-msvc
             os: windows-latest
@@ -109,15 +97,6 @@ jobs:
         run: |
           "target/${TARGET}/release/${BIN_NAME}${BIN_EXT}" --version
           "target/${TARGET}/release/${BIN_NAME}${BIN_EXT}" --help > /dev/null
-
-      - name: Verify cross-compiled macOS x64 binary architecture
-        if: matrix.target == 'x86_64-apple-darwin'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          file "target/${TARGET}/release/${BIN_NAME}"
-          file "target/${TARGET}/release/${BIN_NAME}" | grep -q 'x86_64'
 
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
