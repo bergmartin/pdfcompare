@@ -12,6 +12,7 @@ use crate::report::{
     round_f64, BoundingBox, DiffMode, PageDiffMode, RoutingMetrics, TextDiffSummary,
     WordDiffEntry, WordDiffOp,
 };
+use crate::rules::ResolvedZonePt;
 
 /// Thresholds controlling automatic per-page routing between Text and Pixel diff modes.
 #[derive(Debug, Clone, Copy)]
@@ -448,11 +449,13 @@ pub fn merge_adjacent_boxes(mut boxes: Vec<BoundingBox>) -> Vec<BoundingBox> {
     merged
 }
 
-/// Render a deterministic side-by-side PNG highlighting changed/inserted/deleted word regions.
+/// Render a deterministic side-by-side PNG highlighting excluded zones and changed/inserted/deleted word regions.
 pub fn render_text_diff_image(
     baseline_img: &RgbaImage,
     generated_img: &RgbaImage,
     summary: &TextDiffSummary,
+    baseline_excluded: &[ResolvedZonePt],
+    generated_excluded: &[ResolvedZonePt],
     dpi: u32,
     out_path: &Path,
 ) -> Result<(), AppError> {
@@ -487,6 +490,28 @@ pub fn render_text_diff_image(
     }
 
     let scale = (dpi as f32) / 72.0;
+
+    let excl_fill = Rgba([120, 130, 145, 55]);
+    let excl_border = Rgba([100, 110, 125, 200]);
+    for z in baseline_excluded {
+        let bb = &z.bbox;
+        let px0 = ((bb.x0 * scale).floor() as i32).max(0) as u32;
+        let py0 = ((bb.y0 * scale).floor() as i32).max(0) as u32;
+        let px1 = ((bb.x1 * scale).ceil() as u32).min(left_w);
+        let py1 = ((bb.y1 * scale).ceil() as u32).min(left_h);
+        fill_rect_alpha(&mut canvas, px0, py0, px1, py1, excl_fill);
+        stroke_rect(&mut canvas, px0, py0, px1, py1, 1, excl_border);
+    }
+    for z in generated_excluded {
+        let bb = &z.bbox;
+        let px0 = right_x_off + ((bb.x0 * scale).floor() as i32).max(0) as u32;
+        let py0 = ((bb.y0 * scale).floor() as i32).max(0) as u32;
+        let px1 = (right_x_off + (bb.x1 * scale).ceil() as u32).min(total_w);
+        let py1 = ((bb.y1 * scale).ceil() as u32).min(right_h);
+        fill_rect_alpha(&mut canvas, px0, py0, px1, py1, excl_fill);
+        stroke_rect(&mut canvas, px0, py0, px1, py1, 1, excl_border);
+    }
+
     for entry in &summary.diffs {
         let (left_fill, left_stroke, right_fill, right_stroke) = match entry.op {
             WordDiffOp::Delete => (

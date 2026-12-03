@@ -108,6 +108,18 @@ struct Cli {
     /// Also generate a standalone HTML report table at <out-dir>/report.html
     #[arg(long, default_value_t = false)]
     html_report: bool,
+
+    /// Path to a JSON or YAML rules file defining zones to exclude from comparison
+    #[arg(long)]
+    rules: Option<PathBuf>,
+
+    /// Generate a starter JSON or YAML exclusion rules file from detected diffs (.json or .yaml/.yml)
+    #[arg(long)]
+    generate_rules: Option<PathBuf>,
+
+    /// Padding in PDF points added around auto-generated exclusion zones (used with --generate-rules)
+    #[arg(long, default_value_t = 4.0)]
+    rules_padding: f64,
 }
 
 fn main() -> ExitCode {
@@ -146,6 +158,9 @@ fn main() -> ExitCode {
         backend: cli.backend.into(),
         pdfium_lib: cli.pdfium_lib,
         html_report: cli.html_report,
+        rules_path: cli.rules,
+        generate_rules: cli.generate_rules,
+        rules_padding: cli.rules_padding,
     };
 
     match run(&config) {
@@ -160,6 +175,9 @@ fn main() -> ExitCode {
                     "HTML report written to: {}",
                     config.out_dir.join("report.html").display()
                 );
+            }
+            if let Some(rules_out) = &config.generate_rules {
+                println!("Rules file written to: {}", rules_out.display());
             }
             if report.passed {
                 ExitCode::from(0)

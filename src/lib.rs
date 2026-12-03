@@ -2,6 +2,7 @@ pub mod page_align;
 pub mod pdf_backend;
 pub mod pixel_diff;
 pub mod report;
+pub mod rules;
 pub mod text_diff;
 
 use std::fs;
@@ -12,11 +13,16 @@ use rayon::prelude::*;
 use crate::page_align::{align_pages, compute_thumb_8x8, AlignedPair, PageFingerprint};
 use crate::pdf_backend::{AppError, BackendKind, DocSide, PdfEngine, WorkerSession};
 use crate::pixel_diff::{
-    diff_images, render_pixel_diff_image, render_unmatched_page_image, PixelDiffConfig,
+    diff_images_with_exclusions, render_pixel_diff_image, render_unmatched_page_image,
+    PixelDiffConfig,
 };
 use crate::report::{
-    round_f64, write_html_report, write_report, ComparisonReport, DiffMode, PageDiffMode,
-    PageReport, PageStatus,
+    round_f64, write_html_report, write_report, AppliedExcludedZone, BoundingBox, ComparisonReport,
+    DiffMode, PageDiffMode, PageReport, PageStatus,
+};
+use crate::rules::{
+    build_rules_from_report, excluded_text_differs, filter_page_text, load_rules_file,
+    mask_image_zones_white, write_rules_file, ResolvedZonePt, ResolvedZonePx, RulesConfig,
 };
 use crate::text_diff::{
     diff_words_anchored, evaluate_text_accessibility, render_text_diff_image, select_page_mode,
@@ -38,6 +44,9 @@ pub struct Config {
     pub backend: BackendKind,
     pub pdfium_lib: Option<PathBuf>,
     pub html_report: bool,
+    pub rules_path: Option<PathBuf>,
+    pub generate_rules: Option<PathBuf>,
+    pub rules_padding: f64,
 }
 
 impl Config {
@@ -80,6 +89,12 @@ impl Config {
                 self.routing.max_noise_ratio
             )));
         }
+        if !self.rules_padding.is_finite() || self.rules_padding < 0.0 {
+            return Err(AppError::InvalidArgs(format!(
+                "--rules-padding must be a finite number >= 0.0, got {}",
+                self.rules_padding
+            )));
+        }
         Ok(())
     }
 }
@@ -87,6 +102,11 @@ impl Config {
 /// Execute the full deterministic PDF comparison pipeline and write `report.json` + diff PNGs.
 pub fn run(config: &Config) -> Result<ComparisonReport, AppError> {
     config.validate()?;
+
+    let rules = match &config.rules_path {
+        Some(path) => load_rules_file(path)?,
+        None => RulesConfig::default(),
+    };
 
     fs::create_dir_all(&config.out_dir).map_err(|source| AppError::Io {
         path: config.out_dir.clone(),
@@ -117,18 +137,34 @@ pub fn run(config: &Config) -> Result<ComparisonReport, AppError> {
 
     // Pass 1: Extract compact per-page fingerprints in bounded parallel batches.
     // Bitmaps/text buffers are dropped immediately so peak memory stays bounded by `jobs`.
-    let mut base_fps =
-        fingerprint_document(&pool, &engine, DocSide::Baseline, base_count, batch_size, &config.routing)?;
-    let mut gen_fps =
-        fingerprint_document(&pool, &engine, DocSide::Generated, gen_count, batch_size, &config.routing)?;
+    let mut base_fps = fingerprint_document(
+        &pool,
+        &engine,
+        DocSide::Baseline,
+        base_count,
+        batch_size,
+        config.dpi,
+        &config.routing,
+        &rules,
+    )?;
+    let mut gen_fps = fingerprint_document(
+        &pool,
+        &engine,
+        DocSide::Generated,
+        gen_count,
+        batch_size,
+        config.dpi,
+        &config.routing,
+        &rules,
+    )?;
 
-    // If either document has non-text/scanned pages, attach lightweight 24 DPI 8x8 thumbnails
+    // If either document has non-text/scanned pages, attach lightweight 36 DPI 8x8 thumbnails
     // for pages missing text (or across all pages if needed for cross-mode alignment).
     let any_non_text = base_fps.iter().any(|f| !f.has_accessible_text)
         || gen_fps.iter().any(|f| !f.has_accessible_text);
     if any_non_text {
-        populate_thumbnails(&pool, &engine, DocSide::Baseline, &mut base_fps, batch_size)?;
-        populate_thumbnails(&pool, &engine, DocSide::Generated, &mut gen_fps, batch_size)?;
+        populate_thumbnails(&pool, &engine, DocSide::Baseline, &mut base_fps, batch_size, &rules)?;
+        populate_thumbnails(&pool, &engine, DocSide::Generated, &mut gen_fps, batch_size, &rules)?;
     }
 
     // Align pages across insertions/deletions before per-page diffing.
@@ -161,7 +197,16 @@ pub fn run(config: &Config) -> Result<ComparisonReport, AppError> {
                                 });
                             }
                         };
-                        process_aligned_slot(session, *slot_index, pair, config, &pixel_cfg)
+                        process_aligned_slot(
+                            session,
+                            *slot_index,
+                            pair,
+                            config,
+                            &pixel_cfg,
+                            &rules,
+                            base_count,
+                            gen_count,
+                        )
                     },
                 )
                 .collect()
@@ -173,6 +218,7 @@ pub fn run(config: &Config) -> Result<ComparisonReport, AppError> {
 
     let summary = ComparisonReport::build_summary(&page_reports);
     let passed = summary.pages_exceeding_tolerance == 0;
+    let result = ComparisonReport::compute_result(passed, summary.pages_with_rule_diffs);
 
     let report = ComparisonReport {
         schema_version: 1,
@@ -185,7 +231,10 @@ pub fn run(config: &Config) -> Result<ComparisonReport, AppError> {
         generated_file: file_basename(&config.generated),
         baseline_page_count: base_count,
         generated_page_count: gen_count,
+        rules_file: config.rules_path.as_deref().map(file_basename),
+        excluded_zone_rules_count: rules.exclude_zones.len(),
         passed,
+        result,
         summary,
         pages: page_reports,
     };
@@ -193,6 +242,10 @@ pub fn run(config: &Config) -> Result<ComparisonReport, AppError> {
     write_report(&config.out_dir, &report)?;
     if config.html_report {
         write_html_report(&config.out_dir, &report)?;
+    }
+    if let Some(out_rules_path) = &config.generate_rules {
+        let generated = build_rules_from_report(&report, &rules, config.rules_padding);
+        write_rules_file(out_rules_path, &generated)?;
     }
     Ok(report)
 }
@@ -203,13 +256,16 @@ fn file_basename(path: &std::path::Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fingerprint_document(
     pool: &rayon::ThreadPool,
     engine: &PdfEngine,
     side: DocSide,
     page_count: usize,
     batch_size: usize,
+    dpi: u32,
     routing: &RoutingConfig,
+    rules: &RulesConfig,
 ) -> Result<Vec<PageFingerprint>, AppError> {
     let indices: Vec<usize> = (0..page_count).collect();
     let mut fps = Vec::with_capacity(page_count);
@@ -230,7 +286,15 @@ fn fingerprint_document(
                                 });
                             }
                         };
-                        let text_data = session.extract_page_text(side, page_idx)?;
+                        let raw_text_data = session.extract_page_text(side, page_idx)?;
+                        let zones_pt = rules.resolve_for_page_pt(
+                            page_idx,
+                            page_count,
+                            raw_text_data.width_pt,
+                            raw_text_data.height_pt,
+                            dpi,
+                        );
+                        let text_data = filter_page_text(&raw_text_data, &zones_pt);
                         let acc = evaluate_text_accessibility(&text_data, routing);
                         Ok(PageFingerprint::from_text_data(
                             &text_data,
@@ -254,7 +318,9 @@ fn populate_thumbnails(
     side: DocSide,
     fps: &mut [PageFingerprint],
     batch_size: usize,
+    rules: &RulesConfig,
 ) -> Result<(), AppError> {
+    let page_count = fps.len();
     for chunk in fps.chunks_mut(batch_size) {
         let res: Result<(), AppError> = pool.install(|| {
             chunk
@@ -271,7 +337,17 @@ fn populate_thumbnails(
                                 });
                             }
                         };
-                        let img = session.render_page(side, fp.page_index, 36)?;
+                        let mut img = session.render_page(side, fp.page_index, 36)?;
+                        if !rules.exclude_zones.is_empty() {
+                            let zones_px = rules.resolve_for_page_px(
+                                fp.page_index,
+                                page_count,
+                                img.width(),
+                                img.height(),
+                                36,
+                            );
+                            mask_image_zones_white(&mut img, &zones_px);
+                        }
                         fp.thumb_8x8 = Some(compute_thumb_8x8(&img));
                         drop(img);
                         Ok(())
@@ -284,17 +360,76 @@ fn populate_thumbnails(
     Ok(())
 }
 
+fn dedup_applied_pt_zones(
+    base_zones: &[ResolvedZonePt],
+    gen_zones: &[ResolvedZonePt],
+) -> Vec<AppliedExcludedZone> {
+    let mut out: Vec<AppliedExcludedZone> = Vec::new();
+    for z in base_zones.iter().chain(gen_zones.iter()) {
+        let item = AppliedExcludedZone {
+            name: z.name.clone(),
+            bbox: z.bbox,
+        };
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn merge_resolved_px_zones(
+    base_zones: Vec<ResolvedZonePx>,
+    gen_zones: Vec<ResolvedZonePx>,
+) -> Vec<ResolvedZonePx> {
+    let mut out = Vec::new();
+    for z in base_zones.into_iter().chain(gen_zones) {
+        if !out.contains(&z) {
+            out.push(z);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_aligned_slot(
     session: &WorkerSession,
     slot_index: usize,
     pair: &AlignedPair,
     config: &Config,
     pixel_cfg: &PixelDiffConfig,
+    rules: &RulesConfig,
+    base_count: usize,
+    gen_count: usize,
 ) -> Result<PageReport, AppError> {
     match (pair.baseline, pair.generated) {
         (Some(base_idx), Some(gen_idx)) => {
-            let base_text = session.extract_page_text(DocSide::Baseline, base_idx)?;
-            let gen_text = session.extract_page_text(DocSide::Generated, gen_idx)?;
+            let raw_base_text = session.extract_page_text(DocSide::Baseline, base_idx)?;
+            let raw_gen_text = session.extract_page_text(DocSide::Generated, gen_idx)?;
+            let base_zones_pt = rules.resolve_for_page_pt(
+                base_idx,
+                base_count,
+                raw_base_text.width_pt,
+                raw_base_text.height_pt,
+                config.dpi,
+            );
+            let gen_zones_pt = rules.resolve_for_page_pt(
+                gen_idx,
+                gen_count,
+                raw_gen_text.width_pt,
+                raw_gen_text.height_pt,
+                config.dpi,
+            );
+            let excluded_text_diff = excluded_text_differs(
+                &raw_base_text,
+                &base_zones_pt,
+                &raw_gen_text,
+                &gen_zones_pt,
+            );
+            let base_text = filter_page_text(&raw_base_text, &base_zones_pt);
+            let gen_text = filter_page_text(&raw_gen_text, &gen_zones_pt);
+            drop(raw_base_text);
+            drop(raw_gen_text);
+
             let (mode, routing_metrics) =
                 select_page_mode(config.mode, &base_text, &gen_text, &config.routing);
 
@@ -317,6 +452,8 @@ fn process_aligned_slot(
                             &base_img,
                             &gen_img,
                             &outcome.summary,
+                            &base_zones_pt,
+                            &gen_zones_pt,
                             config.dpi,
                             &abs_path,
                         )?;
@@ -327,7 +464,11 @@ fn process_aligned_slot(
                         None
                     };
 
+                    let excluded_zones = dedup_applied_pt_zones(&base_zones_pt, &gen_zones_pt);
                     let exceeds_tolerance = outcome.diff_ratio > config.max_diff_ratio;
+                    let excluded_diff_detected = excluded_text_diff;
+                    let result =
+                        PageReport::compute_result(exceeds_tolerance, excluded_diff_detected);
                     Ok(PageReport {
                         slot_index,
                         status: PageStatus::Matched,
@@ -337,36 +478,73 @@ fn process_aligned_slot(
                         alignment_similarity: pair.similarity,
                         diff_ratio: outcome.diff_ratio,
                         exceeds_tolerance,
+                        result,
+                        excluded_diff_detected,
                         routing: Some(routing_metrics),
                         text_diff: Some(outcome.summary),
                         pixel_diff: None,
+                        excluded_zones,
                         diff_image,
                     })
                 }
                 PageDiffMode::Pixel | PageDiffMode::Unmatched => {
                     drop(base_text);
                     drop(gen_text);
+                    drop(base_zones_pt);
+                    drop(gen_zones_pt);
 
                     let base_img =
                         session.render_page(DocSide::Baseline, base_idx, config.dpi)?;
                     let gen_img =
                         session.render_page(DocSide::Generated, gen_idx, config.dpi)?;
 
-                    let outcome = diff_images(&base_img, &gen_img, pixel_cfg);
+                    let base_zones_px = rules.resolve_for_page_px(
+                        base_idx,
+                        base_count,
+                        base_img.width(),
+                        base_img.height(),
+                        config.dpi,
+                    );
+                    let gen_zones_px = rules.resolve_for_page_px(
+                        gen_idx,
+                        gen_count,
+                        base_img.width(),
+                        base_img.height(),
+                        config.dpi,
+                    );
+                    let px_zones = merge_resolved_px_zones(base_zones_px, gen_zones_px);
+
+                    let outcome =
+                        diff_images_with_exclusions(&base_img, &gen_img, pixel_cfg, &px_zones);
                     drop(gen_img);
 
                     let diff_image = if outcome.summary.changed_pixels > 0 {
                         let rel_path = format!("diffs/page_{:04}_pixel_diff.png", slot_index + 1);
                         let abs_path = config.out_dir.join(&rel_path);
-                        render_pixel_diff_image(&base_img, &outcome, &abs_path)?;
+                        render_pixel_diff_image(&base_img, &outcome, &px_zones, &abs_path)?;
                         Some(rel_path)
                     } else {
                         None
                     };
 
                     drop(base_img);
+                    let excluded_zones = px_zones
+                        .into_iter()
+                        .map(|z| AppliedExcludedZone {
+                            name: z.name,
+                            bbox: BoundingBox::new(
+                                z.x0 as f32,
+                                z.y0 as f32,
+                                z.x1 as f32,
+                                z.y1 as f32,
+                            ),
+                        })
+                        .collect();
                     let diff_ratio = outcome.summary.changed_pixel_ratio;
                     let exceeds_tolerance = diff_ratio > config.max_diff_ratio;
+                    let excluded_diff_detected = outcome.excluded_changed_pixels > 0;
+                    let result =
+                        PageReport::compute_result(exceeds_tolerance, excluded_diff_detected);
 
                     Ok(PageReport {
                         slot_index,
@@ -377,9 +555,12 @@ fn process_aligned_slot(
                         alignment_similarity: pair.similarity,
                         diff_ratio,
                         exceeds_tolerance,
+                        result,
+                        excluded_diff_detected,
                         routing: Some(routing_metrics),
                         text_diff: None,
                         pixel_diff: Some(outcome.summary),
+                        excluded_zones,
                         diff_image,
                     })
                 }
@@ -394,6 +575,7 @@ fn process_aligned_slot(
 
             let diff_ratio = 1.0;
             let exceeds_tolerance = diff_ratio > config.max_diff_ratio;
+            let result = PageReport::compute_result(exceeds_tolerance, false);
             Ok(PageReport {
                 slot_index,
                 status: PageStatus::Inserted,
@@ -403,9 +585,12 @@ fn process_aligned_slot(
                 alignment_similarity: None,
                 diff_ratio,
                 exceeds_tolerance,
+                result,
+                excluded_diff_detected: false,
                 routing: None,
                 text_diff: None,
                 pixel_diff: None,
+                excluded_zones: Vec::new(),
                 diff_image: Some(rel_path),
             })
         }
@@ -418,6 +603,7 @@ fn process_aligned_slot(
 
             let diff_ratio = 1.0;
             let exceeds_tolerance = diff_ratio > config.max_diff_ratio;
+            let result = PageReport::compute_result(exceeds_tolerance, false);
             Ok(PageReport {
                 slot_index,
                 status: PageStatus::Deleted,
@@ -427,9 +613,12 @@ fn process_aligned_slot(
                 alignment_similarity: None,
                 diff_ratio,
                 exceeds_tolerance,
+                result,
+                excluded_diff_detected: false,
                 routing: None,
                 text_diff: None,
                 pixel_diff: None,
+                excluded_zones: Vec::new(),
                 diff_image: Some(rel_path),
             })
         }

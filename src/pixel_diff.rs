@@ -5,6 +5,7 @@ use image::{Rgba, RgbaImage};
 
 use crate::pdf_backend::AppError;
 use crate::report::{round_f64, BoundingBox, PixelAlignment, PixelDiffSummary};
+use crate::rules::{build_pixel_exclusion_mask, ResolvedZonePx};
 use crate::text_diff::{fill_rect_alpha, stroke_rect, write_deterministic_png};
 
 /// Configuration for pixel-to-pixel comparison.
@@ -28,6 +29,7 @@ pub struct PixelDiffOutcome {
     pub summary: PixelDiffSummary,
     pub aligned_generated: RgbaImage,
     pub changed_mask: Vec<u8>,
+    pub excluded_changed_pixels: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -201,6 +203,23 @@ fn eval_rot_shift_sad(
     }
 }
 
+fn mask_luma_zones_white(luma: &mut [u8], w: u32, h: u32, zones: &[ResolvedZonePx]) {
+    if zones.is_empty() || w == 0 || h == 0 {
+        return;
+    }
+    let w_us = w as usize;
+    for z in zones {
+        let x0 = z.x0.min(w);
+        let x1 = z.x1.min(w);
+        let y0 = z.y0.min(h);
+        let y1 = z.y1.min(h);
+        for y in y0..y1 {
+            let row = (y as usize) * w_us;
+            luma[row + (x0 as usize)..row + (x1 as usize)].fill(255);
+        }
+    }
+}
+
 /// Estimate sub-page scan alignment `(dx, dy, rotation_deg)` between baseline and generated images.
 ///
 /// Only accepts non-zero rotation or shift when it improves SAD by at least 5% over `(0, 0, 0.0)`
@@ -210,13 +229,25 @@ pub fn estimate_alignment(
     gen_img: &RgbaImage,
     dpi: u32,
 ) -> PixelAlignment {
+    estimate_alignment_with_exclusions(base_img, gen_img, dpi, &[])
+}
+
+/// Estimate sub-page scan alignment while ignoring pixels inside `excluded_zones`.
+pub fn estimate_alignment_with_exclusions(
+    base_img: &RgbaImage,
+    gen_img: &RgbaImage,
+    dpi: u32,
+    excluded_zones: &[ResolvedZonePx],
+) -> PixelAlignment {
     let bw = base_img.width();
     let bh = base_img.height();
     let gw = gen_img.width();
     let gh = gen_img.height();
 
-    let base_luma = rgba_to_luma(base_img);
-    let gen_luma = rgba_to_luma(gen_img);
+    let mut base_luma = rgba_to_luma(base_img);
+    let mut gen_luma = rgba_to_luma(gen_img);
+    mask_luma_zones_white(&mut base_luma, bw, bh, excluded_zones);
+    mask_luma_zones_white(&mut gen_luma, gw, gh, excluded_zones);
     let base_full = LumaPlane {
         data: &base_luma,
         width: bw,
@@ -513,10 +544,20 @@ pub fn diff_images(
     gen_img: &RgbaImage,
     cfg: &PixelDiffConfig,
 ) -> PixelDiffOutcome {
+    diff_images_with_exclusions(base_img, gen_img, cfg, &[])
+}
+
+/// Align, threshold, and compute pixel differences + grouped bounding boxes while ignoring `excluded_zones`.
+pub fn diff_images_with_exclusions(
+    base_img: &RgbaImage,
+    gen_img: &RgbaImage,
+    cfg: &PixelDiffConfig,
+    excluded_zones: &[ResolvedZonePx],
+) -> PixelDiffOutcome {
     let w = base_img.width();
     let h = base_img.height();
 
-    let alignment = estimate_alignment(base_img, gen_img, cfg.dpi);
+    let alignment = estimate_alignment_with_exclusions(base_img, gen_img, cfg.dpi, excluded_zones);
     let (aligned_generated, [ox0, oy0, ox1, oy1]) = apply_alignment(w, h, gen_img, alignment);
 
     let cell_size = (cfg.dpi / 18).clamp(8, 16);
@@ -524,8 +565,10 @@ pub fn diff_images(
     let grid_h = (h.div_ceil(cell_size)).max(1) as usize;
     let mut cells = vec![CellBounds::default(); grid_w * grid_h];
 
-    let total_pixels = u64::from(ox1.saturating_sub(ox0)) * u64::from(oy1.saturating_sub(oy0));
+    let excluded_mask = build_pixel_exclusion_mask(w, h, excluded_zones);
+    let mut total_pixels = 0u64;
     let mut changed_pixels = 0u64;
+    let mut excluded_changed_pixels = 0u64;
     let mut changed_mask = vec![0u8; (w as usize) * (h as usize)];
 
     let b_raw = base_img.as_raw();
@@ -537,14 +580,22 @@ pub fn diff_images(
         let cy = (y / cell_size) as usize;
         let row = (y as usize) * w_us;
         for x in ox0..ox1 {
-            let idx = (row + (x as usize)) * 4;
+            let px_pos = row + (x as usize);
+            let idx = px_pos * 4;
             let dr = b_raw[idx].abs_diff(g_raw[idx]);
             let dg = b_raw[idx + 1].abs_diff(g_raw[idx + 1]);
             let db = b_raw[idx + 2].abs_diff(g_raw[idx + 2]);
             let max_diff = dr.max(dg).max(db);
+            if excluded_mask.as_ref().is_some_and(|m| m[px_pos] != 0) {
+                if max_diff > threshold {
+                    excluded_changed_pixels += 1;
+                }
+                continue;
+            }
+            total_pixels += 1;
             if max_diff > threshold {
                 changed_pixels += 1;
-                changed_mask[row + (x as usize)] = 1;
+                changed_mask[px_pos] = 1;
                 let cx = (x / cell_size) as usize;
                 let cell = &mut cells[cy * grid_w + cx];
                 cell.active = true;
@@ -683,14 +734,16 @@ pub fn diff_images(
         summary,
         aligned_generated,
         changed_mask,
+        excluded_changed_pixels,
     }
 }
 
 /// Render a deterministic side-by-side PNG showing baseline vs aligned generated page
-/// with magenta pixel diff overlay and grouped red bounding boxes.
+/// with excluded-zone shading, magenta pixel diff overlay, and grouped red bounding boxes.
 pub fn render_pixel_diff_image(
     base_img: &RgbaImage,
     outcome: &PixelDiffOutcome,
+    excluded_zones: &[ResolvedZonePx],
     out_path: &Path,
 ) -> Result<(), AppError> {
     let w = base_img.width();
@@ -725,6 +778,19 @@ pub fn render_pixel_diff_image(
             }
             canvas.put_pixel(right_off + x, y, px);
         }
+    }
+
+    let excl_fill = Rgba([120, 130, 145, 55]);
+    let excl_border = Rgba([100, 110, 125, 200]);
+    for z in excluded_zones {
+        let x0 = z.x0.min(w);
+        let y0 = z.y0.min(h);
+        let x1 = z.x1.min(w);
+        let y1 = z.y1.min(h);
+        fill_rect_alpha(&mut canvas, x0, y0, x1, y1, excl_fill);
+        stroke_rect(&mut canvas, x0, y0, x1, y1, 1, excl_border);
+        fill_rect_alpha(&mut canvas, right_off + x0, y0, right_off + x1, y1, excl_fill);
+        stroke_rect(&mut canvas, right_off + x0, y0, right_off + x1, y1, 1, excl_border);
     }
 
     let red_border = Rgba([220, 30, 30, 255]);
@@ -819,5 +885,47 @@ mod tests {
         assert_eq!(out.summary.alignment.dy, -5);
         assert_eq!(out.summary.changed_pixels, 0);
         assert_eq!(out.summary.changed_pixel_ratio, 0.0);
+    }
+
+    #[test]
+    fn test_pixel_diff_excludes_zones_and_prevents_alignment_skew() {
+        let mut base = RgbaImage::from_pixel(300, 300, Rgba([255, 255, 255, 255]));
+        // Draw static anchor content outside exclusion zone
+        draw_box(&mut base, 30, 150, 90, 210, Rgba([20, 20, 20, 255]));
+        // Draw dynamic block inside exclusion zone [180..270, 20..70)
+        draw_box(&mut base, 190, 25, 250, 60, Rgba([10, 10, 10, 255]));
+
+        let mut gen = base.clone();
+        // Shift dynamic block heavily inside the excluded zone
+        draw_box(&mut gen, 190, 25, 250, 60, Rgba([255, 255, 255, 255]));
+        draw_box(&mut gen, 200, 30, 265, 65, Rgba([0, 0, 0, 255]));
+
+        let zones = vec![ResolvedZonePx {
+            name: Some("timestamp".to_string()),
+            x0: 180,
+            y0: 20,
+            x1: 270,
+            y1: 70,
+        }];
+
+        let cfg = PixelDiffConfig::default();
+        let out_excl = diff_images_with_exclusions(&base, &gen, &cfg, &zones);
+        assert_eq!(out_excl.summary.alignment.dx, 0);
+        assert_eq!(out_excl.summary.alignment.dy, 0);
+        assert_eq!(out_excl.summary.changed_pixels, 0);
+        assert_eq!(out_excl.summary.changed_pixel_ratio, 0.0);
+        assert_eq!(out_excl.summary.total_pixels, 300 * 300 - 90 * 50);
+        assert!(out_excl.excluded_changed_pixels > 0);
+
+        // Identical excluded zone -> 0 excluded_changed_pixels
+        let out_same = diff_images_with_exclusions(&base, &base, &cfg, &zones);
+        assert_eq!(out_same.excluded_changed_pixels, 0);
+
+        // Now add a real change outside the excluded zone
+        draw_box(&mut gen, 120, 180, 140, 200, Rgba([0, 0, 0, 255]));
+        let out_with_real = diff_images_with_exclusions(&base, &gen, &cfg, &zones);
+        assert_eq!(out_with_real.summary.changed_pixels, 400);
+        assert_eq!(out_with_real.summary.diff_boxes.len(), 1);
+        assert!(out_with_real.excluded_changed_pixels > 0);
     }
 }

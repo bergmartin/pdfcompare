@@ -178,6 +178,42 @@ pub struct PixelDiffSummary {
     pub diff_boxes: Vec<BoundingBox>,
 }
 
+/// Exclusion zone applied to a page during comparison (in top-left coordinates for that page's mode).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppliedExcludedZone {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub bbox: BoundingBox,
+}
+
+/// Final comparison outcome for a page or the overall document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ComparisonResult {
+    #[default]
+    Pass,
+    Rule,
+    Fail,
+}
+
+impl ComparisonResult {
+    pub fn as_upper_str(&self) -> &'static str {
+        match self {
+            ComparisonResult::Pass => "PASS",
+            ComparisonResult::Rule => "RULE",
+            ComparisonResult::Fail => "FAIL",
+        }
+    }
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Complete report for one aligned slot (matched page pair, inserted page, or deleted page).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageReport {
@@ -189,10 +225,28 @@ pub struct PageReport {
     pub alignment_similarity: Option<f64>,
     pub diff_ratio: f64,
     pub exceeds_tolerance: bool,
+    #[serde(default)]
+    pub result: ComparisonResult,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub excluded_diff_detected: bool,
     pub routing: Option<RoutingMetrics>,
     pub text_diff: Option<TextDiffSummary>,
     pub pixel_diff: Option<PixelDiffSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_zones: Vec<AppliedExcludedZone>,
     pub diff_image: Option<String>,
+}
+
+impl PageReport {
+    pub fn compute_result(exceeds_tolerance: bool, excluded_diff_detected: bool) -> ComparisonResult {
+        if exceeds_tolerance {
+            ComparisonResult::Fail
+        } else if excluded_diff_detected {
+            ComparisonResult::Rule
+        } else {
+            ComparisonResult::Pass
+        }
+    }
 }
 
 /// Document-wide aggregate summary.
@@ -206,6 +260,8 @@ pub struct ReportSummary {
     pub pixel_mode_pages: usize,
     pub pages_with_diffs: usize,
     pub pages_exceeding_tolerance: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub pages_with_rule_diffs: usize,
     pub max_page_diff_ratio: f64,
     pub mean_page_diff_ratio: f64,
 }
@@ -223,12 +279,28 @@ pub struct ComparisonReport {
     pub generated_file: String,
     pub baseline_page_count: usize,
     pub generated_page_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_file: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub excluded_zone_rules_count: usize,
     pub passed: bool,
+    #[serde(default)]
+    pub result: ComparisonResult,
     pub summary: ReportSummary,
     pub pages: Vec<PageReport>,
 }
 
 impl ComparisonReport {
+    pub fn compute_result(passed: bool, pages_with_rule_diffs: usize) -> ComparisonResult {
+        if !passed {
+            ComparisonResult::Fail
+        } else if pages_with_rule_diffs > 0 {
+            ComparisonResult::Rule
+        } else {
+            ComparisonResult::Pass
+        }
+    }
+
     pub fn build_summary(pages: &[PageReport]) -> ReportSummary {
         let mut matched_pages = 0usize;
         let mut inserted_pages = 0usize;
@@ -237,6 +309,7 @@ impl ComparisonReport {
         let mut pixel_mode_pages = 0usize;
         let mut pages_with_diffs = 0usize;
         let mut pages_exceeding_tolerance = 0usize;
+        let mut pages_with_rule_diffs = 0usize;
         let mut max_ratio = 0.0f64;
         let mut sum_ratio = 0.0f64;
 
@@ -256,6 +329,9 @@ impl ComparisonReport {
             }
             if p.exceeds_tolerance {
                 pages_exceeding_tolerance += 1;
+            }
+            if p.excluded_diff_detected {
+                pages_with_rule_diffs += 1;
             }
             if p.diff_ratio > max_ratio {
                 max_ratio = p.diff_ratio;
@@ -278,6 +354,7 @@ impl ComparisonReport {
             pixel_mode_pages,
             pages_with_diffs,
             pages_exceeding_tolerance,
+            pages_with_rule_diffs,
             max_page_diff_ratio: round_f64(max_ratio, 6),
             mean_page_diff_ratio: round_f64(mean_ratio, 6),
         }
@@ -303,7 +380,7 @@ pub fn write_report(out_dir: &Path, report: &ComparisonReport) -> Result<PathBuf
 
 /// Format a concise deterministic summary suitable for CI stdout logs.
 pub fn format_ci_summary(report: &ComparisonReport) -> String {
-    let status = if report.passed { "PASS" } else { "FAIL" };
+    let status = report.result.as_upper_str();
     let mut out = String::new();
     out.push_str(&format!(
         "pdf-diff-ci [{status}] baseline={} ({}p) vs generated={} ({}p)\n",
@@ -335,6 +412,19 @@ pub fn format_ci_summary(report: &ComparisonReport) -> String {
         report.summary.pages_exceeding_tolerance,
         report.summary.max_page_diff_ratio,
     ));
+    if let Some(rules_file) = &report.rules_file {
+        if report.summary.pages_with_rule_diffs > 0 {
+            out.push_str(&format!(
+                "  rules={} ({} exclude zone(s), pages_with_rule_diffs={})\n",
+                rules_file, report.excluded_zone_rules_count, report.summary.pages_with_rule_diffs
+            ));
+        } else {
+            out.push_str(&format!(
+                "  rules={} ({} exclude zone(s))\n",
+                rules_file, report.excluded_zone_rules_count
+            ));
+        }
+    }
     out
 }
 
@@ -346,6 +436,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 h1 { margin: 0; font-size: 1.5rem; }
 .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; }
 .badge-pass { background: #dafbe1; color: #116329; border: 1px solid #4ac26b; }
+.badge-rule { background: #fff8c5; color: #9a6700; border: 1px solid #d4a72c; }
 .badge-fail { background: #ffebe9; color: #cf222e; border: 1px solid #ff8182; }
 .badge-inserted { background: #ddf4ff; color: #0969da; border: 1px solid #54aeff; }
 .badge-deleted { background: #fff8c5; color: #9a6700; border: 1px solid #d4a72c; }
@@ -359,6 +450,7 @@ table { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
 th, td { padding: 9px 12px; border-bottom: 1px solid #d0d7de; text-align: left; vertical-align: top; }
 thead th { background: #f6f8fa; font-weight: 600; color: #24292f; white-space: nowrap; }
 tbody tr:nth-child(even) { background: #fbfcfd; }
+tbody tr.row-rule { background: #fffdf0; }
 tbody tr.row-fail { background: #fff8f8; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; white-space: nowrap; }
 details { margin-top: 4px; }
@@ -521,10 +613,10 @@ fn format_opt_page(page: Option<usize>) -> String {
 /// Render a deterministic, self-contained, XSS-safe HTML5 report with results in a table.
 pub fn render_html_report(report: &ComparisonReport) -> String {
     let css_hash = encode_base64(&sha256_digest(REPORT_CSS.as_bytes()));
-    let overall_badge = if report.passed {
-        r#"<span class="badge badge-pass">PASS</span>"#
-    } else {
-        r#"<span class="badge badge-fail">FAIL</span>"#
+    let overall_badge = match report.result {
+        ComparisonResult::Pass => r#"<span class="badge badge-pass">PASS</span>"#,
+        ComparisonResult::Rule => r#"<span class="badge badge-rule">RULE</span>"#,
+        ComparisonResult::Fail => r#"<span class="badge badge-fail">FAIL</span>"#,
     };
 
     let mode_label = match report.mode_requested {
@@ -559,7 +651,7 @@ pub fn render_html_report(report: &ComparisonReport) -> String {
 
     // Summary cards
     let _ = writeln!(html, r#"  <div class="summary-grid">"#);
-    let cards = [
+    let mut cards = vec![
         (
             "Baseline PDF",
             format!(
@@ -615,6 +707,23 @@ pub fn render_html_report(report: &ComparisonReport) -> String {
             ),
         ),
     ];
+    if let Some(rules_file) = &report.rules_file {
+        let val = if report.summary.pages_with_rule_diffs > 0 {
+            format!(
+                "{} ({} zone(s), {} page(s) with rule diffs)",
+                escape_html(rules_file),
+                report.excluded_zone_rules_count,
+                report.summary.pages_with_rule_diffs
+            )
+        } else {
+            format!(
+                "{} ({} zone(s))",
+                escape_html(rules_file),
+                report.excluded_zone_rules_count
+            )
+        };
+        cards.push(("Exclusion Rules", val));
+    }
     for (label, value) in cards {
         let _ = writeln!(
             html,
@@ -646,10 +755,10 @@ pub fn render_html_report(report: &ComparisonReport) -> String {
     let _ = writeln!(html, "      <tbody>");
 
     for page in &report.pages {
-        let row_class = if page.exceeds_tolerance {
-            r#" class="row-fail""#
-        } else {
-            ""
+        let row_class = match page.result {
+            ComparisonResult::Fail => r#" class="row-fail""#,
+            ComparisonResult::Rule => r#" class="row-rule""#,
+            ComparisonResult::Pass => "",
         };
         let status_badge = match page.status {
             PageStatus::Matched => r#"<span class="badge badge-neutral">matched</span>"#,
@@ -665,10 +774,10 @@ pub fn render_html_report(report: &ComparisonReport) -> String {
             Some(s) => format!("{s:.4}"),
             None => "—".to_string(),
         };
-        let result_badge = if page.exceeds_tolerance {
-            r#"<span class="badge badge-fail">FAIL</span>"#
-        } else {
-            r#"<span class="badge badge-pass">PASS</span>"#
+        let result_badge = match page.result {
+            ComparisonResult::Pass => r#"<span class="badge badge-pass">PASS</span>"#,
+            ComparisonResult::Rule => r#"<span class="badge badge-rule">RULE</span>"#,
+            ComparisonResult::Fail => r#"<span class="badge badge-fail">FAIL</span>"#,
         };
         let pages_cell = format!(
             "{} → {}",
@@ -756,6 +865,33 @@ pub fn render_html_report(report: &ComparisonReport) -> String {
                 " <span class=\"muted\">[{}]</span>",
                 escape_html(&routing.reason)
             );
+        }
+        if !page.excluded_zones.is_empty() {
+            let names: Vec<String> = page
+                .excluded_zones
+                .iter()
+                .filter_map(|z| z.name.as_deref())
+                .map(escape_html)
+                .collect();
+            let diff_note = if page.excluded_diff_detected {
+                " (diff in excluded zone)"
+            } else {
+                ""
+            };
+            if names.is_empty() {
+                let _ = write!(
+                    details,
+                    " <span class=\"muted\">[excluded: {} zone(s){diff_note}]</span>",
+                    page.excluded_zones.len()
+                );
+            } else {
+                let _ = write!(
+                    details,
+                    " <span class=\"muted\">[excluded: {} zone(s): {}{diff_note}]</span>",
+                    page.excluded_zones.len(),
+                    names.join(", ")
+                );
+            }
         }
 
         let visual_cell = match &page.diff_image {
@@ -861,6 +997,8 @@ mod tests {
                 alignment_similarity: Some(0.95),
                 diff_ratio: 0.05,
                 exceeds_tolerance: true,
+                result: ComparisonResult::Fail,
+                excluded_diff_detected: false,
                 routing: Some(RoutingMetrics {
                     baseline_words: 20,
                     generated_words: 20,
@@ -888,6 +1026,10 @@ mod tests {
                     highlight_boxes_generated: vec![BoundingBox::new(10.0, 10.0, 40.0, 22.0)],
                 }),
                 pixel_diff: None,
+                excluded_zones: vec![AppliedExcludedZone {
+                    name: Some("<img src=x onerror=alert(1)>".to_string()),
+                    bbox: BoundingBox::new(0.0, 0.0, 50.0, 20.0),
+                }],
                 diff_image: Some("diffs/page_0001_text_diff.png".to_string()),
             },
             PageReport {
@@ -899,6 +1041,8 @@ mod tests {
                 alignment_similarity: Some(0.99),
                 diff_ratio: 0.0,
                 exceeds_tolerance: false,
+                result: ComparisonResult::Rule,
+                excluded_diff_detected: true,
                 routing: None,
                 text_diff: None,
                 pixel_diff: Some(PixelDiffSummary {
@@ -917,6 +1061,7 @@ mod tests {
                     changed_pixel_ratio: 0.0,
                     diff_boxes: Vec::new(),
                 }),
+                excluded_zones: Vec::new(),
                 // Attempted path traversal should be rejected by allow-list validator
                 diff_image: Some("../etc/passwd".to_string()),
             },
@@ -934,7 +1079,10 @@ mod tests {
             generated_file: "gen\"onmouseover=alert(1).pdf".to_string(),
             baseline_page_count: 2,
             generated_page_count: 2,
+            rules_file: Some("rules<script>alert(1)</script>.yaml".to_string()),
+            excluded_zone_rules_count: 1,
             passed: false,
+            result: ComparisonResult::Fail,
             summary,
             pages,
         };
@@ -947,10 +1095,26 @@ mod tests {
         assert!(html.contains("style-src 'sha256-"));
         assert!(!html.contains("'unsafe-inline'"));
         assert!(!html.contains("<script>"));
+        assert!(!html.contains("<img src=x onerror=alert(1)>"));
         assert!(!html.contains("onmouseover=\"alert"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
         assert!(html.contains("&quot; onmouseover=&quot;alert(1)"));
+        assert!(html.contains("Exclusion Rules"));
         assert!(html.contains(r#"href="diffs/page_0001_text_diff.png""#));
         assert!(!html.contains("../etc/passwd"));
+        assert!(html.contains("badge-rule"));
+        assert!(html.contains(">RULE<"));
+        assert!(html.contains(r#"class="row-rule""#));
+
+        // Overall RULE badge when passed=true and pages_with_rule_diffs > 0
+        let mut rule_report = report.clone();
+        rule_report.passed = true;
+        rule_report.result = ComparisonResult::Rule;
+        rule_report.pages[0].exceeds_tolerance = false;
+        rule_report.pages[0].result = ComparisonResult::Pass;
+        let rule_html = render_html_report(&rule_report);
+        assert!(rule_html.contains(r#"<span class="badge badge-rule">RULE</span>"#));
+        assert!(!rule_html.contains(r#"<span class="badge badge-fail">FAIL</span>"#));
     }
 }

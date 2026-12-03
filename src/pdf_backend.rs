@@ -37,6 +37,9 @@ pub enum AppError {
 
     #[error("Report serialization error: {0}")]
     SerializationError(String),
+
+    #[error("Invalid rules file '{path}': {message}")]
+    InvalidRules { path: PathBuf, message: String },
 }
 
 /// PDF backend selection.
