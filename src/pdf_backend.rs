@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use pdf_oxide::PdfDocument;
 use pdfium_render::prelude::*;
 use thiserror::Error;
 
-use crate::report::BoundingBox;
+use crate::report::{normalize_font_name, BoundingBox, FontStyle};
 
 /// Structured errors that map deterministically to CLI exit code `2`.
 #[derive(Debug, Error)]
@@ -58,12 +59,13 @@ impl BackendKind {
     }
 }
 
-/// Extracted word token with top-left PDF point coordinates (`1/72` inch).
+/// Extracted word token with top-left PDF point coordinates (`1/72` inch) and optional font style.
 #[derive(Debug, Clone)]
 pub struct PageWord {
     pub text: String,
     pub page_index: usize,
     pub bbox: BoundingBox,
+    pub font: Option<FontStyle>,
 }
 
 /// Extracted text tokens and character-level noise stats for a single page.
@@ -467,6 +469,48 @@ fn bind_pdfium_library(
     })
 }
 
+fn font_from_pdf_oxide_word(w: &pdf_oxide::layout::Word) -> Option<FontStyle> {
+    if w.dominant_font.trim().is_empty() && w.avg_font_size <= 0.0 {
+        return None;
+    }
+    Some(FontStyle::new(
+        &w.dominant_font,
+        w.avg_font_size,
+        w.is_bold,
+        w.is_italic,
+    ))
+}
+
+fn font_from_pdf_oxide_chars(chars: &[&pdf_oxide::layout::TextChar]) -> Option<FontStyle> {
+    if chars.is_empty() {
+        return None;
+    }
+    let mut font_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut size_sum = 0.0f64;
+    let mut is_bold = false;
+    let mut is_italic = false;
+    for c in chars {
+        let norm = normalize_font_name(&c.font_name);
+        *font_counts.entry(norm).or_insert(0) += 1;
+        size_sum += f64::from(c.font_size.max(0.0));
+        is_bold |= c.font_weight.is_bold();
+        is_italic |= c.is_italic;
+    }
+    let dominant = font_counts
+        .iter()
+        .max_by(|(a_font, a_cnt), (b_font, b_cnt)| {
+            a_cnt.cmp(b_cnt).then_with(|| b_font.cmp(a_font))
+        })
+        .map(|(font, _)| font.clone())
+        .unwrap_or_default();
+    let avg_size = (size_sum / (chars.len() as f64)) as f32;
+    if dominant.is_empty() && avg_size <= 0.0 {
+        None
+    } else {
+        Some(FontStyle::new(dominant, avg_size, is_bold, is_italic))
+    }
+}
+
 fn extract_text_pdf_oxide(
     doc: &PdfDocument,
     path: &Path,
@@ -515,10 +559,12 @@ fn extract_text_pdf_oxide(
 
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
         if parts.len() <= 1 {
+            let font = font_from_pdf_oxide_word(&w);
             words.push(PageWord {
                 text: trimmed.to_string(),
                 page_index,
                 bbox: BoundingBox::new(x0, y0, x1, y1),
+                font,
             });
         } else {
             let total_chars: usize = parts
@@ -527,16 +573,28 @@ fn extract_text_pdf_oxide(
                 .sum::<usize>()
                 .max(1);
             let box_w = (x1 - x0).max(0.0);
+            let non_ws_chars: Vec<&pdf_oxide::layout::TextChar> =
+                w.chars.iter().filter(|c| !c.char.is_whitespace()).collect();
+            let fallback_font = font_from_pdf_oxide_word(&w);
             let mut cursor_chars = 0usize;
             for part in parts {
                 let plen = part.chars().count().max(1);
                 let px0 = x0 + box_w * (cursor_chars as f32 / total_chars as f32);
+                let char_start = cursor_chars;
                 cursor_chars += plen;
                 let px1 = x0 + box_w * (cursor_chars as f32 / total_chars as f32);
+                let font = if char_start < non_ws_chars.len() && cursor_chars <= non_ws_chars.len()
+                {
+                    font_from_pdf_oxide_chars(&non_ws_chars[char_start..cursor_chars])
+                        .or_else(|| fallback_font.clone())
+                } else {
+                    fallback_font.clone()
+                };
                 words.push(PageWord {
                     text: part.to_string(),
                     page_index,
                     bbox: BoundingBox::new(px0, y0, px1, y1),
+                    font,
                 });
             }
         }
@@ -610,6 +668,59 @@ fn render_page_pdf_oxide(
     })
 }
 
+#[derive(Default)]
+struct PdfiumWordFontAcc {
+    font_counts: BTreeMap<String, usize>,
+    size_sum: f64,
+    char_count: usize,
+    is_bold: bool,
+    is_italic: bool,
+}
+
+impl PdfiumWordFontAcc {
+    fn record(&mut self, name: &str, size_pt: f32, bold: bool, italic: bool) {
+        let norm = normalize_font_name(name);
+        *self.font_counts.entry(norm).or_insert(0) += 1;
+        self.size_sum += f64::from(size_pt.max(0.0));
+        self.char_count += 1;
+        self.is_bold |= bold;
+        self.is_italic |= italic;
+    }
+
+    fn take(&mut self) -> Option<FontStyle> {
+        if self.char_count == 0 {
+            self.font_counts.clear();
+            self.size_sum = 0.0;
+            self.is_bold = false;
+            self.is_italic = false;
+            return None;
+        }
+        let dominant = self
+            .font_counts
+            .iter()
+            .max_by(|(a_font, a_cnt), (b_font, b_cnt)| {
+                a_cnt.cmp(b_cnt).then_with(|| b_font.cmp(a_font))
+            })
+            .map(|(font, _)| font.clone())
+            .unwrap_or_default();
+        let avg_size = (self.size_sum / (self.char_count as f64)) as f32;
+        let is_bold = self.is_bold;
+        let is_italic = self.is_italic;
+
+        self.font_counts.clear();
+        self.size_sum = 0.0;
+        self.char_count = 0;
+        self.is_bold = false;
+        self.is_italic = false;
+
+        if dominant.is_empty() && avg_size <= 0.0 {
+            None
+        } else {
+            Some(FontStyle::new(dominant, avg_size, is_bold, is_italic))
+        }
+    }
+}
+
 fn extract_text_pdfium(
     pdfium: &Pdfium,
     path: &Path,
@@ -643,33 +754,38 @@ fn extract_text_pdfium(
 
     let mut cur_word = String::new();
     let mut cur_bbox: Option<BoundingBox> = None;
+    let mut cur_font = PdfiumWordFontAcc::default();
     let mut prev_right: Option<f32> = None;
     let mut prev_y_mid: Option<f32> = None;
     let mut prev_font_size: f32 = 12.0;
 
-    let flush_word =
-        |words: &mut Vec<PageWord>, cur_word: &mut String, cur_bbox: &mut Option<BoundingBox>| {
-            if !cur_word.is_empty() {
-                if let Some(bbox) = cur_bbox.take() {
-                    words.push(PageWord {
-                        text: std::mem::take(cur_word),
-                        page_index,
-                        bbox,
-                    });
-                } else {
-                    cur_word.clear();
-                }
+    let flush_word = |words: &mut Vec<PageWord>,
+                      cur_word: &mut String,
+                      cur_bbox: &mut Option<BoundingBox>,
+                      cur_font: &mut PdfiumWordFontAcc| {
+        let font = cur_font.take();
+        if !cur_word.is_empty() {
+            if let Some(bbox) = cur_bbox.take() {
+                words.push(PageWord {
+                    text: std::mem::take(cur_word),
+                    page_index,
+                    bbox,
+                    font,
+                });
+            } else {
+                cur_word.clear();
             }
-        };
+        }
+    };
 
     for ch in text.chars().iter() {
         let Some(c) = ch.unicode_char() else {
-            flush_word(&mut words, &mut cur_word, &mut cur_bbox);
+            flush_word(&mut words, &mut cur_word, &mut cur_bbox, &mut cur_font);
             prev_right = None;
             continue;
         };
         if c.is_whitespace() {
-            flush_word(&mut words, &mut cur_word, &mut cur_bbox);
+            flush_word(&mut words, &mut cur_word, &mut cur_bbox, &mut cur_font);
             prev_right = None;
             continue;
         }
@@ -688,18 +804,35 @@ fn extract_text_pdfium(
         let y0 = (height_pt - rect.top().value).clamp(0.0, height_pt);
         let y1 = (height_pt - rect.bottom().value).clamp(y0, height_pt);
         let bbox = BoundingBox::new(x0, y0, x1, y1);
-        let font_sz = ch.scaled_font_size().value.max(4.0);
+        let raw_font_sz = ch.scaled_font_size().value.max(0.0);
+        let font_sz = raw_font_sz.max(4.0);
         let y_mid = 0.5 * (y0 + y1);
 
         if let (Some(pr), Some(py)) = (prev_right, prev_y_mid) {
             let line_jump = (y_mid - py).abs() > prev_font_size * 0.6;
             let horiz_gap = (x0 - pr) > prev_font_size * 0.25;
             if line_jump || horiz_gap {
-                flush_word(&mut words, &mut cur_word, &mut cur_bbox);
+                flush_word(&mut words, &mut cur_word, &mut cur_bbox, &mut cur_font);
             }
         }
 
+        let raw_font_name = ch.font_name();
+        let char_bold = ch
+            .font_weight()
+            .map(|w| {
+                matches!(
+                    w,
+                    PdfFontWeight::Weight600
+                        | PdfFontWeight::Weight700Bold
+                        | PdfFontWeight::Weight800
+                        | PdfFontWeight::Weight900
+                ) || matches!(w, PdfFontWeight::Custom(v) if v >= 600)
+            })
+            .unwrap_or(false);
+        let char_italic = ch.font_is_italic();
+
         cur_word.push(c);
+        cur_font.record(&raw_font_name, raw_font_sz, char_bold, char_italic);
         cur_bbox = Some(match cur_bbox {
             Some(existing) => existing.union(&bbox),
             None => bbox,
@@ -708,7 +841,7 @@ fn extract_text_pdfium(
         prev_y_mid = Some(y_mid);
         prev_font_size = font_sz;
     }
-    flush_word(&mut words, &mut cur_word, &mut cur_bbox);
+    flush_word(&mut words, &mut cur_word, &mut cur_bbox, &mut cur_font);
 
     Ok(PageTextData {
         page_index,

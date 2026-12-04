@@ -5,7 +5,7 @@ use clap::{Parser, ValueEnum};
 
 use pdf_diff_ci::pdf_backend::BackendKind;
 use pdf_diff_ci::report::{format_ci_summary, DiffMode};
-use pdf_diff_ci::text_diff::RoutingConfig;
+use pdf_diff_ci::text_diff::{FontDiffConfig, RoutingConfig};
 use pdf_diff_ci::{run, Config};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -97,6 +97,14 @@ struct Cli {
     #[arg(long, default_value_t = 0.20)]
     max_noise_ratio: f64,
 
+    /// Ignore font differences (name, size, bold, italic) when comparing pages in text diff mode
+    #[arg(long, default_value_t = false)]
+    ignore_fonts: bool,
+
+    /// Maximum allowed font-size difference in PDF points before flagging a font diff
+    #[arg(long, default_value_t = 0.25)]
+    font_size_tolerance: f64,
+
     /// PDF parsing & rasterization backend
     #[arg(long, value_enum, default_value_t = CliBackend::PdfOxide)]
     backend: CliBackend,
@@ -154,6 +162,10 @@ fn main() -> ExitCode {
             min_words: cli.min_words,
             min_text_coverage: cli.min_text_coverage,
             max_noise_ratio: cli.max_noise_ratio,
+        },
+        font_diff: FontDiffConfig {
+            enabled: !cli.ignore_fonts,
+            size_tolerance_pt: cli.font_size_tolerance,
         },
         backend: cli.backend.into(),
         pdfium_lib: cli.pdfium_lib,

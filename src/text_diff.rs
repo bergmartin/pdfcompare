@@ -9,8 +9,8 @@ use similar::{capture_diff_slices, Algorithm, DiffOp};
 
 use crate::pdf_backend::{AppError, PageTextData, PageWord};
 use crate::report::{
-    round_f64, BoundingBox, DiffMode, PageDiffMode, RoutingMetrics, TextDiffSummary, WordDiffEntry,
-    WordDiffOp,
+    round_f64, BoundingBox, DiffMode, FontStyle, PageDiffMode, RoutingMetrics, TextDiffSummary,
+    WordDiffEntry, WordDiffOp,
 };
 use crate::rules::ResolvedZonePt;
 
@@ -155,6 +155,35 @@ pub fn select_page_mode(
     (mode, metrics)
 }
 
+/// Configuration for detecting font differences on textually identical words.
+#[derive(Debug, Clone, Copy)]
+pub struct FontDiffConfig {
+    pub enabled: bool,
+    pub size_tolerance_pt: f64,
+}
+
+impl Default for FontDiffConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            size_tolerance_pt: 0.25,
+        }
+    }
+}
+
+/// Return `true` if two optional word fonts are equivalent within `cfg.size_tolerance_pt`.
+pub fn fonts_match(a: Option<&FontStyle>, b: Option<&FontStyle>, cfg: &FontDiffConfig) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
+        (Some(fa), Some(fb)) => {
+            let size_diff = round_f64((f64::from(fa.size_pt) - f64::from(fb.size_pt)).abs(), 4);
+            let tol = round_f64(cfg.size_tolerance_pt.max(0.0), 4);
+            fa.name == fb.name && fa.bold == fb.bold && fa.italic == fb.italic && size_diff <= tol
+        }
+    }
+}
+
 /// Output of word-by-word page diffing.
 pub struct TextDiffOutcome {
     pub summary: TextDiffSummary,
@@ -164,25 +193,140 @@ pub struct TextDiffOutcome {
 const MAX_SEGMENT_LEN: usize = 512;
 const CHUNK_WINDOW: usize = 256;
 
-/// Perform fast anchored & chunked word-by-word diffing with exact word bounding boxes.
-///
-/// Uses unique 2-word (or 1-word) anchors + Patience LIS to split large word streams into
-/// bounded chunks before invoking `similar::Algorithm::Patience`, avoiding $O(N \times M)$
-/// blowups across huge or 100+ page documents.
+#[derive(Default)]
+struct TextDiffBuilder {
+    diffs: Vec<WordDiffEntry>,
+    inserted_words: usize,
+    deleted_words: usize,
+    replaced_words: usize,
+    font_changed_words: usize,
+    changed_units: usize,
+    last_font_change_indices: Option<(usize, usize)>,
+}
+
+impl TextDiffBuilder {
+    fn push_delete(&mut self, slice: &[PageWord]) {
+        self.last_font_change_indices = None;
+        self.deleted_words += slice.len();
+        self.changed_units += slice.len();
+        self.diffs.push(WordDiffEntry {
+            op: WordDiffOp::Delete,
+            baseline_words: slice.iter().map(|w| w.text.clone()).collect(),
+            generated_words: Vec::new(),
+            baseline_bboxes: slice.iter().map(|w| w.bbox).collect(),
+            generated_bboxes: Vec::new(),
+            baseline_font: None,
+            generated_font: None,
+        });
+    }
+
+    fn push_insert(&mut self, slice: &[PageWord]) {
+        self.last_font_change_indices = None;
+        self.inserted_words += slice.len();
+        self.changed_units += slice.len();
+        self.diffs.push(WordDiffEntry {
+            op: WordDiffOp::Insert,
+            baseline_words: Vec::new(),
+            generated_words: slice.iter().map(|w| w.text.clone()).collect(),
+            baseline_bboxes: Vec::new(),
+            generated_bboxes: slice.iter().map(|w| w.bbox).collect(),
+            baseline_font: None,
+            generated_font: None,
+        });
+    }
+
+    fn push_replace(&mut self, old_slice: &[PageWord], new_slice: &[PageWord]) {
+        self.last_font_change_indices = None;
+        let units = old_slice.len().max(new_slice.len());
+        self.replaced_words += units;
+        self.changed_units += units;
+        self.diffs.push(WordDiffEntry {
+            op: WordDiffOp::Replace,
+            baseline_words: old_slice.iter().map(|w| w.text.clone()).collect(),
+            generated_words: new_slice.iter().map(|w| w.text.clone()).collect(),
+            baseline_bboxes: old_slice.iter().map(|w| w.bbox).collect(),
+            generated_bboxes: new_slice.iter().map(|w| w.bbox).collect(),
+            baseline_font: None,
+            generated_font: None,
+        });
+    }
+
+    fn check_equal_run(
+        &mut self,
+        base_words: &[PageWord],
+        gen_words: &[PageWord],
+        base_offset: usize,
+        gen_offset: usize,
+        font_cfg: &FontDiffConfig,
+    ) {
+        if !font_cfg.enabled {
+            self.last_font_change_indices = None;
+            return;
+        }
+        for (i, (bw, gw)) in base_words.iter().zip(gen_words.iter()).enumerate() {
+            let abs_b = base_offset + i;
+            let abs_g = gen_offset + i;
+            if !fonts_match(bw.font.as_ref(), gw.font.as_ref(), font_cfg) {
+                self.font_changed_words += 1;
+                self.changed_units += 1;
+                let can_coalesce = abs_b > 0
+                    && abs_g > 0
+                    && self.last_font_change_indices == Some((abs_b - 1, abs_g - 1))
+                    && self.diffs.last().is_some_and(|last| {
+                        last.op == WordDiffOp::FontChange
+                            && last.baseline_font == bw.font
+                            && last.generated_font == gw.font
+                    });
+                if can_coalesce {
+                    if let Some(last) = self.diffs.last_mut() {
+                        last.baseline_words.push(bw.text.clone());
+                        last.generated_words.push(gw.text.clone());
+                        last.baseline_bboxes.push(bw.bbox);
+                        last.generated_bboxes.push(gw.bbox);
+                    }
+                } else {
+                    self.diffs.push(WordDiffEntry {
+                        op: WordDiffOp::FontChange,
+                        baseline_words: vec![bw.text.clone()],
+                        generated_words: vec![gw.text.clone()],
+                        baseline_bboxes: vec![bw.bbox],
+                        generated_bboxes: vec![gw.bbox],
+                        baseline_font: bw.font.clone(),
+                        generated_font: gw.font.clone(),
+                    });
+                }
+                self.last_font_change_indices = Some((abs_b, abs_g));
+            } else {
+                self.last_font_change_indices = None;
+            }
+        }
+    }
+}
+
+/// Perform fast anchored & chunked word-by-word diffing with default font checking enabled.
 pub fn diff_words_anchored(
     baseline_words: &[PageWord],
     generated_words: &[PageWord],
+) -> TextDiffOutcome {
+    diff_words_anchored_with_config(baseline_words, generated_words, &FontDiffConfig::default())
+}
+
+/// Perform fast anchored & chunked word-by-word diffing with exact word bounding boxes
+/// and configurable font-difference detection on textually identical words.
+///
+/// Uses unique 2-word anchors + Patience LIS to split large word streams into
+/// bounded chunks before invoking `similar::Algorithm::Patience`, avoiding $O(N \times M)$
+/// blowups across huge or 100+ page documents.
+pub fn diff_words_anchored_with_config(
+    baseline_words: &[PageWord],
+    generated_words: &[PageWord],
+    font_cfg: &FontDiffConfig,
 ) -> TextDiffOutcome {
     let base_tokens: Vec<&str> = baseline_words.iter().map(|w| w.text.as_str()).collect();
     let gen_tokens: Vec<&str> = generated_words.iter().map(|w| w.text.as_str()).collect();
 
     let anchors = find_monotonic_anchors(&base_tokens, &gen_tokens);
-
-    let mut diffs = Vec::new();
-    let mut inserted_words = 0usize;
-    let mut deleted_words = 0usize;
-    let mut replaced_words = 0usize;
-    let mut changed_units = 0usize;
+    let mut builder = TextDiffBuilder::default();
 
     let mut prev_a = 0usize;
     let mut prev_b = 0usize;
@@ -198,11 +342,19 @@ pub fn diff_words_anchored(
                 &generated_words[prev_b..anchor_b],
                 &base_tokens[prev_a..anchor_a],
                 &gen_tokens[prev_b..anchor_b],
-                &mut diffs,
-                &mut inserted_words,
-                &mut deleted_words,
-                &mut replaced_words,
-                &mut changed_units,
+                prev_a,
+                prev_b,
+                &mut builder,
+                font_cfg,
+            );
+        }
+        if anchor_len > 0 {
+            builder.check_equal_run(
+                &baseline_words[anchor_a..anchor_a + anchor_len],
+                &generated_words[anchor_b..anchor_b + anchor_len],
+                anchor_a,
+                anchor_b,
+                font_cfg,
             );
         }
         prev_a = anchor_a + anchor_len;
@@ -211,7 +363,7 @@ pub fn diff_words_anchored(
 
     let mut raw_base_boxes = Vec::new();
     let mut raw_gen_boxes = Vec::new();
-    for d in &diffs {
+    for d in &builder.diffs {
         raw_base_boxes.extend(d.baseline_bboxes.iter().copied());
         raw_gen_boxes.extend(d.generated_bboxes.iter().copied());
     }
@@ -220,16 +372,17 @@ pub fn diff_words_anchored(
     let highlight_boxes_generated = merge_adjacent_boxes(raw_gen_boxes);
 
     let denom = baseline_words.len().max(generated_words.len()).max(1) as f64;
-    let diff_ratio = round_f64((changed_units as f64) / denom, 6);
+    let diff_ratio = round_f64((builder.changed_units as f64) / denom, 6);
 
     let summary = TextDiffSummary {
         coordinate_space: "top_left_pdf_points".to_string(),
         baseline_word_count: baseline_words.len(),
         generated_word_count: generated_words.len(),
-        inserted_words,
-        deleted_words,
-        replaced_words,
-        diffs,
+        inserted_words: builder.inserted_words,
+        deleted_words: builder.deleted_words,
+        replaced_words: builder.replaced_words,
+        font_changed_words: builder.font_changed_words,
+        diffs: builder.diffs,
         highlight_boxes_baseline,
         highlight_boxes_generated,
     };
@@ -323,11 +476,10 @@ fn diff_segment(
     gen_words: &[PageWord],
     base_tokens: &[&str],
     gen_tokens: &[&str],
-    diffs: &mut Vec<WordDiffEntry>,
-    inserted_words: &mut usize,
-    deleted_words: &mut usize,
-    replaced_words: &mut usize,
-    changed_units: &mut usize,
+    base_offset: usize,
+    gen_offset: usize,
+    builder: &mut TextDiffBuilder,
+    font_cfg: &FontDiffConfig,
 ) {
     if base_tokens.is_empty() && gen_tokens.is_empty() {
         return;
@@ -337,34 +489,28 @@ fn diff_segment(
         let ops = capture_diff_slices(Algorithm::Patience, base_tokens, gen_tokens);
         for op in ops {
             match op {
-                DiffOp::Equal { .. } => {}
+                DiffOp::Equal {
+                    old_index,
+                    new_index,
+                    len,
+                } => {
+                    builder.check_equal_run(
+                        &base_words[old_index..old_index + len],
+                        &gen_words[new_index..new_index + len],
+                        base_offset + old_index,
+                        gen_offset + new_index,
+                        font_cfg,
+                    );
+                }
                 DiffOp::Delete {
                     old_index, old_len, ..
                 } => {
-                    let slice = &base_words[old_index..old_index + old_len];
-                    *deleted_words += old_len;
-                    *changed_units += old_len;
-                    diffs.push(WordDiffEntry {
-                        op: WordDiffOp::Delete,
-                        baseline_words: slice.iter().map(|w| w.text.clone()).collect(),
-                        generated_words: Vec::new(),
-                        baseline_bboxes: slice.iter().map(|w| w.bbox).collect(),
-                        generated_bboxes: Vec::new(),
-                    });
+                    builder.push_delete(&base_words[old_index..old_index + old_len]);
                 }
                 DiffOp::Insert {
                     new_index, new_len, ..
                 } => {
-                    let slice = &gen_words[new_index..new_index + new_len];
-                    *inserted_words += new_len;
-                    *changed_units += new_len;
-                    diffs.push(WordDiffEntry {
-                        op: WordDiffOp::Insert,
-                        baseline_words: Vec::new(),
-                        generated_words: slice.iter().map(|w| w.text.clone()).collect(),
-                        baseline_bboxes: Vec::new(),
-                        generated_bboxes: slice.iter().map(|w| w.bbox).collect(),
-                    });
+                    builder.push_insert(&gen_words[new_index..new_index + new_len]);
                 }
                 DiffOp::Replace {
                     old_index,
@@ -372,18 +518,10 @@ fn diff_segment(
                     new_index,
                     new_len,
                 } => {
-                    let old_slice = &base_words[old_index..old_index + old_len];
-                    let new_slice = &gen_words[new_index..new_index + new_len];
-                    let units = old_len.max(new_len);
-                    *replaced_words += units;
-                    *changed_units += units;
-                    diffs.push(WordDiffEntry {
-                        op: WordDiffOp::Replace,
-                        baseline_words: old_slice.iter().map(|w| w.text.clone()).collect(),
-                        generated_words: new_slice.iter().map(|w| w.text.clone()).collect(),
-                        baseline_bboxes: old_slice.iter().map(|w| w.bbox).collect(),
-                        generated_bboxes: new_slice.iter().map(|w| w.bbox).collect(),
-                    });
+                    builder.push_replace(
+                        &base_words[old_index..old_index + old_len],
+                        &gen_words[new_index..new_index + new_len],
+                    );
                 }
             }
         }
@@ -405,11 +543,10 @@ fn diff_segment(
             &gen_words[b0..b1],
             &base_tokens[a0..a1],
             &gen_tokens[b0..b1],
-            diffs,
-            inserted_words,
-            deleted_words,
-            replaced_words,
-            changed_units,
+            base_offset + a0,
+            gen_offset + b0,
+            builder,
+            font_cfg,
         );
     }
 }
@@ -525,6 +662,12 @@ pub fn render_text_diff_image(
                 Rgba([225, 130, 20, 255]),
                 Rgba([46, 184, 92, 85]),
                 Rgba([225, 130, 20, 255]),
+            ),
+            WordDiffOp::FontChange => (
+                Rgba([130, 80, 223, 75]),
+                Rgba([110, 50, 200, 255]),
+                Rgba([130, 80, 223, 75]),
+                Rgba([110, 50, 200, 255]),
             ),
         };
 
@@ -652,6 +795,10 @@ mod tests {
     use super::*;
 
     fn make_words(words: &[&str]) -> Vec<PageWord> {
+        make_words_with_font(words, None)
+    }
+
+    fn make_words_with_font(words: &[&str], font: Option<FontStyle>) -> Vec<PageWord> {
         words
             .iter()
             .enumerate()
@@ -664,6 +811,7 @@ mod tests {
                     72.0 + (i % 10) as f32 * 45.0 + 38.0,
                     72.0 + (i / 10) as f32 * 16.0 + 12.0,
                 ),
+                font: font.clone(),
             })
             .collect()
     }
@@ -721,5 +869,110 @@ mod tests {
         assert_eq!(outcome.summary.replaced_words, 1);
         assert_eq!(outcome.summary.inserted_words, 2);
         assert!(outcome.diff_ratio > 0.0 && outcome.diff_ratio < 0.01);
+    }
+
+    #[test]
+    fn test_font_diff_coalesces_across_anchors_and_detects_identical_text() {
+        let tokens = ["Alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+        let base_words = make_words_with_font(
+            &tokens,
+            Some(FontStyle::new("Helvetica", 12.0, false, false)),
+        );
+        let gen_words = make_words_with_font(
+            &tokens,
+            Some(FontStyle::new("Times-Roman", 12.0, false, false)),
+        );
+
+        let outcome = diff_words_anchored(&base_words, &gen_words);
+        assert_eq!(outcome.summary.inserted_words, 0);
+        assert_eq!(outcome.summary.deleted_words, 0);
+        assert_eq!(outcome.summary.replaced_words, 0);
+        assert_eq!(outcome.summary.font_changed_words, 6);
+        assert_eq!(outcome.diff_ratio, 1.0);
+        assert_eq!(outcome.summary.diffs.len(), 1);
+        assert_eq!(outcome.summary.diffs[0].op, WordDiffOp::FontChange);
+        assert_eq!(outcome.summary.diffs[0].baseline_words.len(), 6);
+        assert_eq!(
+            outcome.summary.diffs[0]
+                .baseline_font
+                .as_ref()
+                .unwrap()
+                .name,
+            "Helvetica"
+        );
+        assert_eq!(
+            outcome.summary.diffs[0]
+                .generated_font
+                .as_ref()
+                .unwrap()
+                .name,
+            "Times-Roman"
+        );
+    }
+
+    #[test]
+    fn test_font_size_tolerance_boundary() {
+        let tokens = ["Invoice", "Total", "Amount", "Due", "Now"];
+        let base_words = make_words_with_font(
+            &tokens,
+            Some(FontStyle::new("Helvetica", 12.0, false, false)),
+        );
+        let gen_within = make_words_with_font(
+            &tokens,
+            Some(FontStyle::new("Helvetica", 12.1, false, false)),
+        );
+        let gen_outside = make_words_with_font(
+            &tokens,
+            Some(FontStyle::new("Helvetica", 12.11, false, false)),
+        );
+
+        let cfg = FontDiffConfig {
+            enabled: true,
+            size_tolerance_pt: 0.1,
+        };
+
+        let ok = diff_words_anchored_with_config(&base_words, &gen_within, &cfg);
+        assert_eq!(ok.summary.font_changed_words, 0);
+        assert_eq!(ok.diff_ratio, 0.0);
+
+        let fail = diff_words_anchored_with_config(&base_words, &gen_outside, &cfg);
+        assert_eq!(fail.summary.font_changed_words, 5);
+        assert_eq!(fail.diff_ratio, 1.0);
+    }
+
+    #[test]
+    fn test_font_style_bold_italic_mixed_with_replace_and_ignore_flag() {
+        let tokens = ["One", "Two", "Three", "Four", "Five", "Six"];
+        let base_words = make_words_with_font(
+            &tokens,
+            Some(FontStyle::new("Helvetica", 12.0, false, false)),
+        );
+        let mut gen_words = base_words.clone();
+        gen_words[1].font = Some(FontStyle::new("Helvetica-Bold", 12.0, true, false));
+        gen_words[3].text = "FOUR_MODIFIED".to_string();
+        gen_words[4].font = Some(FontStyle::new("Helvetica-Oblique", 12.0, false, true));
+
+        let outcome = diff_words_anchored(&base_words, &gen_words);
+        assert_eq!(outcome.summary.replaced_words, 1);
+        assert_eq!(outcome.summary.font_changed_words, 2);
+        assert_eq!(outcome.summary.diffs.len(), 3);
+        assert_eq!(outcome.summary.diffs[0].op, WordDiffOp::FontChange);
+        assert_eq!(outcome.summary.diffs[0].baseline_words, vec!["Two"]);
+        assert_eq!(outcome.summary.diffs[1].op, WordDiffOp::Replace);
+        assert_eq!(outcome.summary.diffs[2].op, WordDiffOp::FontChange);
+        assert_eq!(outcome.summary.diffs[2].baseline_words, vec!["Five"]);
+
+        let ignored = diff_words_anchored_with_config(
+            &base_words,
+            &gen_words,
+            &FontDiffConfig {
+                enabled: false,
+                size_tolerance_pt: 0.25,
+            },
+        );
+        assert_eq!(ignored.summary.replaced_words, 1);
+        assert_eq!(ignored.summary.font_changed_words, 0);
+        assert_eq!(ignored.summary.diffs.len(), 1);
+        assert_eq!(ignored.summary.diffs[0].op, WordDiffOp::Replace);
     }
 }

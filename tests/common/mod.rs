@@ -1,11 +1,32 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+
+/// A styled text run used in `FixturePage::StyledText`.
+#[derive(Debug, Clone)]
+pub struct StyledSpan {
+    pub text: String,
+    pub base_font: String,
+    pub font_size: f32,
+}
+
+impl StyledSpan {
+    pub fn new(text: impl Into<String>, base_font: impl Into<String>, font_size: f32) -> Self {
+        Self {
+            text: text.into(),
+            base_font: base_font.into(),
+            font_size,
+        }
+    }
+}
 
 /// A single page specification for generating deterministic PDF 1.4 test fixtures.
 pub enum FixturePage {
     /// Text page rendered with standard Type1 Helvetica at explicit lines.
     Text { lines: Vec<String> },
+    /// Text page rendered with explicit per-span Type1 fonts and font sizes.
+    StyledText { lines: Vec<Vec<StyledSpan>> },
     /// Image-only page with an embedded raw RGB XObject (zero text operators).
     RgbImage {
         width: u32,
@@ -40,14 +61,42 @@ pub fn build_fixture_pdf_bytes(pages: &[FixturePage]) -> Vec<u8> {
     // Object layout:
     // 1: Catalog
     // 2: Pages
-    // 3: Helvetica Font
-    // For each page i:
-    //   page_obj_id = 4 + i * 3 (or 4 + i*2 + image_obj if any) -> let's allocate dynamically!
+    // 3..: Deterministic sorted Type1 font objects
+    // Remaining objects: pages, content streams, and image XObjects.
     let mut objects: Vec<(usize, Vec<u8>)> = Vec::new();
     let catalog_id = 1usize;
     let pages_id = 2usize;
-    let font_id = 3usize;
-    let mut next_id = 4usize;
+
+    let mut font_names: BTreeSet<String> = BTreeSet::new();
+    for page in pages {
+        match page {
+            FixturePage::Text { .. } => {
+                font_names.insert("Helvetica".to_string());
+            }
+            FixturePage::StyledText { lines } => {
+                for line in lines {
+                    for span in line {
+                        font_names.insert(span.base_font.clone());
+                    }
+                }
+            }
+            FixturePage::RgbImage { .. } => {}
+        }
+    }
+    if font_names.is_empty() {
+        font_names.insert("Helvetica".to_string());
+    }
+
+    let mut next_id = 3usize;
+    let mut font_map: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    for (idx, name) in font_names.into_iter().enumerate() {
+        let res_name = format!("F{}", idx + 1);
+        let obj_id = next_id;
+        next_id += 1;
+        let font_obj = format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} >>").into_bytes();
+        objects.push((obj_id, font_obj));
+        font_map.insert(name, (res_name, obj_id));
+    }
 
     let mut page_ids = Vec::with_capacity(pages.len());
 
@@ -60,8 +109,9 @@ pub fn build_fixture_pdf_bytes(pages: &[FixturePage]) -> Vec<u8> {
 
         match page {
             FixturePage::Text { lines } => {
+                let (res_name, font_id) = &font_map["Helvetica"];
                 let mut stream = String::new();
-                stream.push_str("BT\n/F1 12 Tf\n72 720 Td\n16 TL\n");
+                let _ = writeln!(stream, "BT\n/{res_name} 12 Tf\n72 720 Td\n16 TL");
                 for (idx, line) in lines.iter().enumerate() {
                     if idx > 0 {
                         stream.push_str("T*\n");
@@ -78,7 +128,51 @@ pub fn build_fixture_pdf_bytes(pages: &[FixturePage]) -> Vec<u8> {
 
                 let page_obj = format!(
                     "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 612 792] \
-                     /Resources << /Font << /F1 {font_id} 0 R >> >> /Contents {content_id} 0 R >>"
+                     /Resources << /Font << /{res_name} {font_id} 0 R >> >> /Contents {content_id} 0 R >>"
+                )
+                .into_bytes();
+
+                objects.push((page_id, page_obj));
+                objects.push((content_id, content_obj));
+            }
+            FixturePage::StyledText { lines } => {
+                let mut page_fonts: BTreeSet<&str> = BTreeSet::new();
+                let mut stream = String::from("BT\n72 720 Td\n16 TL\n");
+                for (idx, line) in lines.iter().enumerate() {
+                    if idx > 0 {
+                        stream.push_str("T*\n");
+                    }
+                    for span in line {
+                        page_fonts.insert(span.base_font.as_str());
+                        let (res_name, _) = &font_map[&span.base_font];
+                        let _ = writeln!(
+                            stream,
+                            "/{res_name} {} Tf ({}) Tj",
+                            span.font_size,
+                            escape_pdf_string(&span.text)
+                        );
+                    }
+                }
+                stream.push_str("ET\n");
+
+                let font_dict_entries: String = page_fonts
+                    .iter()
+                    .map(|name| {
+                        let (res_name, obj_id) = &font_map[*name];
+                        format!("/{res_name} {obj_id} 0 R")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+
+                let content_bytes = stream.into_bytes();
+                let mut content_obj =
+                    format!("<< /Length {} >>\nstream\n", content_bytes.len()).into_bytes();
+                content_obj.extend_from_slice(&content_bytes);
+                content_obj.extend_from_slice(b"\nendstream");
+
+                let page_obj = format!(
+                    "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 612 792] \
+                     /Resources << /Font << {font_dict_entries} >> >> /Contents {content_id} 0 R >>"
                 )
                 .into_bytes();
 
@@ -131,11 +225,9 @@ pub fn build_fixture_pdf_bytes(pages: &[FixturePage]) -> Vec<u8> {
         page_ids.len()
     )
     .into_bytes();
-    let font_obj = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec();
 
     objects.push((catalog_id, catalog_obj));
     objects.push((pages_id, pages_obj));
-    objects.push((font_id, font_obj));
     objects.sort_by_key(|(id, _)| *id);
 
     let mut pdf = Vec::new();

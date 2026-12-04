@@ -5,7 +5,7 @@ Fast, deterministic, CI/CD-ready dual-mode PDF comparison CLI written in Rust us
 ## Key Features
 
 - **Per-Page Dual-Mode Routing (`--mode auto`)**:
-  - **Word-by-Word Text Diff Mode**: Routed automatically when both aligned pages have sufficient accessible text (`>= 15` words or `>= 5%` text bounding-box coverage) and low OCR/encoding garble (`<= 20%`). Uses unique shingle anchors + Patience LIS + bounded chunked `similar::Algorithm::Patience` diffing so 100+ page documents stay fast without $O(N \times M)$ blowups. Emits word diffs with top-left PDF point bounding boxes and side-by-side highlighted PNGs.
+  - **Word-by-Word Text Diff Mode**: Routed automatically when both aligned pages have sufficient accessible text (`>= 15` words or `>= 5%` text bounding-box coverage) and low OCR/encoding garble (`<= 20%`). Uses unique shingle anchors + Patience LIS + bounded chunked `similar::Algorithm::Patience` diffing so 100+ page documents stay fast without $O(N \times M)$ blowups. Also detects font differences (font family, size beyond `--font-size-tolerance`, bold, and italic, with PDF subset-tag normalization) on textually identical words unless `--ignore-fonts` is set. Emits word and font diffs (`insert`, `delete`, `replace`, `font_change`) with top-left PDF point bounding boxes and side-by-side highlighted PNGs.
   - **Pixel-to-Pixel Diff Mode**: Routed automatically when text is missing, sparse, or noisy (scanned/image pages), or when forced via `--mode pixel`. Estimates and corrects minor scan shifts `(dx, dy)` and slight rotations before computing max-channel absolute pixel diffs (`> 24` by default), grouping nearby changes into bounding boxes, and writing visual diff PNGs.
 - **Page Alignment Across Insertions & Deletions**: Computes compact per-page fingerprints (FNV-1a text shingles + 8×8 thumbnails for image pages) and aligns pages via banded Needleman-Wunsch dynamic programming before diffing so early page insertions/deletions do not cascade into false diffs across 100+ pages.
 - **Bounded Memory & Parallelism**: Processes pages in bounded Rayon batches (`jobs * 2`) with explicit `--jobs` worker limits and drops per-page bitmaps immediately after writing diff artifacts.
@@ -43,6 +43,8 @@ Common options:
 - `--min-words <USIZE>`: Minimum word count for text mode routing (default: `15`)
 - `--min-text-coverage <FLOAT>`: Minimum text bbox coverage `[0.0, 1.0]` for text mode (default: `0.05`)
 - `--max-noise-ratio <FLOAT>`: Maximum garble/noise ratio `[0.0, 1.0]` before pixel fallback (default: `0.20`)
+- `--ignore-fonts`: Ignore font differences (family, size, bold, italic) when comparing identical text
+- `--font-size-tolerance <FLOAT>`: Maximum allowed font-size difference in PDF points before flagging a font diff (default: `0.25`)
 - `--backend <pdf-oxide|pdfium>`: PDF engine backend (default: `pdf-oxide`)
 - `--pdfium-lib <PATH>`: Explicit path to `libpdfium.so` / `pdfium.dll` / `libpdfium.dylib` (or directory containing it)
 
@@ -212,6 +214,6 @@ jobs:
 ## `report.json` Structure
 
 `report.json` includes:
-- Top-level metadata: `schema_version`, `backend`, `mode_requested`, `dpi`, `max_diff_ratio`, `pixel_threshold`, `baseline_file`, `generated_file`, `baseline_page_count`, `generated_page_count`, `rules_file`, `excluded_zone_rules_count`, `passed`, `result` (`pass|rule|fail`).
-- `summary`: `total_slots`, `matched_pages`, `inserted_pages`, `deleted_pages`, `text_mode_pages`, `pixel_mode_pages`, `pages_with_diffs`, `pages_exceeding_tolerance`, `pages_with_rule_diffs`, `max_page_diff_ratio`, `mean_page_diff_ratio`.
-- `pages[]`: Per-slot `slot_index`, `status` (`matched|inserted|deleted`), `mode` (`text|pixel|unmatched`), `baseline_page`, `generated_page`, `alignment_similarity`, `diff_ratio`, `exceeds_tolerance`, `result` (`pass|rule|fail`), `excluded_diff_detected`, `routing`, `text_diff` (with `diffs[]` word ops & bounding boxes in `top_left_pdf_points`), `pixel_diff` (with `alignment`, `changed_pixels`, `changed_pixel_ratio`, and grouped `diff_boxes` in `top_left_pixels`), `excluded_zones`, and relative `diff_image` path.
+- Top-level metadata: `schema_version`, `backend`, `mode_requested`, `dpi`, `max_diff_ratio`, `pixel_threshold`, `check_fonts`, `font_size_tolerance`, `baseline_file`, `generated_file`, `baseline_page_count`, `generated_page_count`, `rules_file`, `excluded_zone_rules_count`, `passed`, `result` (`pass|rule|fail`).
+- `summary`: `total_slots`, `matched_pages`, `inserted_pages`, `deleted_pages`, `text_mode_pages`, `pixel_mode_pages`, `pages_with_diffs`, `pages_exceeding_tolerance`, `pages_with_rule_diffs`, `pages_with_font_diffs`, `max_page_diff_ratio`, `mean_page_diff_ratio`.
+- `pages[]`: Per-slot `slot_index`, `status` (`matched|inserted|deleted`), `mode` (`text|pixel|unmatched`), `baseline_page`, `generated_page`, `alignment_similarity`, `diff_ratio`, `exceeds_tolerance`, `result` (`pass|rule|fail`), `excluded_diff_detected`, `routing`, `text_diff` (with `font_changed_words`, `diffs[]` word/font ops including `font_change` with `baseline_font`/`generated_font`, and bounding boxes in `top_left_pdf_points`), `pixel_diff` (with `alignment`, `changed_pixels`, `changed_pixel_ratio`, and grouped `diff_boxes` in `top_left_pixels`), `excluded_zones`, and relative `diff_image` path.

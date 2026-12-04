@@ -3,8 +3,10 @@ mod common;
 use std::fs;
 use std::process::Command;
 
-use common::{fill_rgb_rect, white_rgb, write_fixture_pdf, FixturePage};
-use pdf_diff_ci::report::{ComparisonReport, ComparisonResult, PageDiffMode, PageStatus};
+use common::{fill_rgb_rect, white_rgb, write_fixture_pdf, FixturePage, StyledSpan};
+use pdf_diff_ci::report::{
+    ComparisonReport, ComparisonResult, PageDiffMode, PageStatus, WordDiffOp,
+};
 use tempfile::tempdir;
 
 fn bin_path() -> &'static str {
@@ -1488,4 +1490,467 @@ exclude_zones:
     let pass_html = fs::read_to_string(out_pass.join("report.html")).unwrap();
     assert!(pass_html.contains(r#"<span class="badge badge-pass">PASS</span>"#));
     assert!(!pass_html.contains(r#"<span class="badge badge-rule">RULE</span>"#));
+}
+
+fn styled_lines_uniform(lines: &[String], base_font: &str, font_size: f32) -> Vec<Vec<StyledSpan>> {
+    lines
+        .iter()
+        .map(|l| vec![StyledSpan::new(l.clone(), base_font, font_size)])
+        .collect()
+}
+
+#[test]
+fn test_font_family_diff_identical_text_fails_and_ignore_fonts_passes() {
+    let dir = tempdir().unwrap();
+    let base_pdf = dir.path().join("base_helvetica.pdf");
+    let gen_pdf = dir.path().join("gen_times.pdf");
+    let out_default = dir.path().join("out_default");
+    let out_ignored = dir.path().join("out_ignored");
+
+    let lines = rich_text_lines("Alpha");
+    write_fixture_pdf(
+        &base_pdf,
+        &[FixturePage::StyledText {
+            lines: styled_lines_uniform(&lines, "Helvetica", 12.0),
+        }],
+    );
+    write_fixture_pdf(
+        &gen_pdf,
+        &[FixturePage::StyledText {
+            lines: styled_lines_uniform(&lines, "Times-Roman", 12.0),
+        }],
+    );
+
+    // Default run: identical text but different font family -> exit 1
+    let default_run = Command::new(bin_path())
+        .args([
+            base_pdf.to_str().unwrap(),
+            gen_pdf.to_str().unwrap(),
+            "--out-dir",
+            out_default.to_str().unwrap(),
+            "--html-report",
+            "--max-diff-ratio",
+            "0.0",
+            "--jobs",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        default_run.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&default_run.stderr)
+    );
+
+    let report: ComparisonReport =
+        serde_json::from_str(&fs::read_to_string(out_default.join("report.json")).unwrap())
+            .unwrap();
+    assert!(!report.passed);
+    assert!(report.check_fonts);
+    assert_eq!(report.summary.pages_with_font_diffs, 1);
+    assert_eq!(report.pages[0].mode, PageDiffMode::Text);
+
+    let td = report.pages[0].text_diff.as_ref().unwrap();
+    assert_eq!(td.inserted_words, 0);
+    assert_eq!(td.deleted_words, 0);
+    assert_eq!(td.replaced_words, 0);
+    assert!(td.font_changed_words > 0);
+    assert_eq!(td.font_changed_words, td.baseline_word_count);
+    assert!(td.diffs.iter().all(|d| d.op == WordDiffOp::FontChange));
+    assert_eq!(
+        td.diffs[0].baseline_font.as_ref().unwrap().name,
+        "Helvetica"
+    );
+    assert_eq!(
+        td.diffs[0].generated_font.as_ref().unwrap().name,
+        "Times-Roman"
+    );
+
+    let diff_img_rel = report.pages[0].diff_image.as_ref().unwrap();
+    assert!(out_default.join(diff_img_rel).is_file());
+
+    let html = fs::read_to_string(out_default.join("report.html")).unwrap();
+    assert!(html.contains("font_change"));
+    assert!(html.contains("Helvetica"));
+    assert!(html.contains("Times-Roman"));
+
+    // With --ignore-fonts -> exit 0, zero diffs
+    let ignored_run = Command::new(bin_path())
+        .args([
+            base_pdf.to_str().unwrap(),
+            gen_pdf.to_str().unwrap(),
+            "--out-dir",
+            out_ignored.to_str().unwrap(),
+            "--ignore-fonts",
+            "--max-diff-ratio",
+            "0.0",
+            "--jobs",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ignored_run.status.code(), Some(0));
+
+    let ignored_report: ComparisonReport =
+        serde_json::from_str(&fs::read_to_string(out_ignored.join("report.json")).unwrap())
+            .unwrap();
+    assert!(ignored_report.passed);
+    assert!(!ignored_report.check_fonts);
+    assert_eq!(ignored_report.pages[0].diff_ratio, 0.0);
+    assert_eq!(
+        ignored_report.pages[0]
+            .text_diff
+            .as_ref()
+            .unwrap()
+            .font_changed_words,
+        0
+    );
+    assert!(ignored_report.pages[0].diff_image.is_none());
+}
+
+#[test]
+fn test_single_word_bold_italic_and_size_tolerance_diffs() {
+    let dir = tempdir().unwrap();
+    let base_pdf = dir.path().join("base.pdf");
+    let styled_pdf = dir.path().join("styled.pdf");
+    let slight_size_pdf = dir.path().join("slight_size.pdf");
+    let big_size_pdf = dir.path().join("big_size.pdf");
+
+    let base_lines = vec![
+        vec![StyledSpan::new(
+            "Quarterly Revenue Summary Report Overview Section",
+            "Helvetica",
+            12.0,
+        )],
+        vec![StyledSpan::new(
+            "Total operational expenses remained steady across all regions",
+            "Helvetica",
+            12.0,
+        )],
+        vec![StyledSpan::new(
+            "All verification checks completed without any missing records",
+            "Helvetica",
+            12.0,
+        )],
+    ];
+    let styled_lines = vec![
+        vec![StyledSpan::new(
+            "Quarterly Revenue Summary Report Overview Section",
+            "Helvetica",
+            12.0,
+        )],
+        vec![
+            StyledSpan::new("Total operational ", "Helvetica", 12.0),
+            StyledSpan::new("expenses", "Helvetica-Bold", 12.0),
+            StyledSpan::new(" remained ", "Helvetica", 12.0),
+            StyledSpan::new("steady", "Helvetica-Oblique", 12.0),
+            StyledSpan::new(" across all regions", "Helvetica", 12.0),
+        ],
+        vec![StyledSpan::new(
+            "All verification checks completed without any missing records",
+            "Helvetica",
+            12.0,
+        )],
+    ];
+
+    write_fixture_pdf(
+        &base_pdf,
+        &[FixturePage::StyledText {
+            lines: base_lines.clone(),
+        }],
+    );
+    write_fixture_pdf(
+        &styled_pdf,
+        &[FixturePage::StyledText {
+            lines: styled_lines,
+        }],
+    );
+
+    let out_styled = dir.path().join("out_styled");
+    let styled_run = Command::new(bin_path())
+        .args([
+            base_pdf.to_str().unwrap(),
+            styled_pdf.to_str().unwrap(),
+            "--out-dir",
+            out_styled.to_str().unwrap(),
+            "--max-diff-ratio",
+            "0.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(styled_run.status.code(), Some(1));
+    let styled_report: ComparisonReport =
+        serde_json::from_str(&fs::read_to_string(out_styled.join("report.json")).unwrap()).unwrap();
+    let td = styled_report.pages[0].text_diff.as_ref().unwrap();
+    assert_eq!(td.inserted_words, 0);
+    assert_eq!(td.deleted_words, 0);
+    assert_eq!(td.replaced_words, 0);
+    assert_eq!(td.font_changed_words, 2);
+    assert_eq!(td.diffs.len(), 2);
+    assert_eq!(td.diffs[0].baseline_words, vec!["expenses"]);
+    assert!(td.diffs[0].generated_font.as_ref().unwrap().bold);
+    assert!(!td.diffs[0].generated_font.as_ref().unwrap().italic);
+    assert_eq!(td.diffs[1].baseline_words, vec!["steady"]);
+    assert!(td.diffs[1].generated_font.as_ref().unwrap().italic);
+    assert!(!td.diffs[1].generated_font.as_ref().unwrap().bold);
+
+    // Size change 12.0 -> 12.2: passes under default 0.25pt, fails under 0.1pt
+    let slight_lines = styled_lines_uniform(&rich_text_lines("Size"), "Helvetica", 12.2);
+    let base_size_lines = styled_lines_uniform(&rich_text_lines("Size"), "Helvetica", 12.0);
+    let big_lines = styled_lines_uniform(&rich_text_lines("Size"), "Helvetica", 15.0);
+
+    let base_size_pdf = dir.path().join("base_size.pdf");
+    write_fixture_pdf(
+        &base_size_pdf,
+        &[FixturePage::StyledText {
+            lines: base_size_lines,
+        }],
+    );
+    write_fixture_pdf(
+        &slight_size_pdf,
+        &[FixturePage::StyledText {
+            lines: slight_lines,
+        }],
+    );
+    write_fixture_pdf(
+        &big_size_pdf,
+        &[FixturePage::StyledText { lines: big_lines }],
+    );
+
+    let out_tol_ok = dir.path().join("out_tol_ok");
+    let tol_ok = Command::new(bin_path())
+        .args([
+            base_size_pdf.to_str().unwrap(),
+            slight_size_pdf.to_str().unwrap(),
+            "--out-dir",
+            out_tol_ok.to_str().unwrap(),
+            "--max-diff-ratio",
+            "0.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(tol_ok.status.code(), Some(0));
+
+    let out_tol_strict = dir.path().join("out_tol_strict");
+    let tol_strict = Command::new(bin_path())
+        .args([
+            base_size_pdf.to_str().unwrap(),
+            slight_size_pdf.to_str().unwrap(),
+            "--out-dir",
+            out_tol_strict.to_str().unwrap(),
+            "--font-size-tolerance",
+            "0.1",
+            "--max-diff-ratio",
+            "0.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(tol_strict.status.code(), Some(1));
+
+    let out_big = dir.path().join("out_big");
+    let big_run = Command::new(bin_path())
+        .args([
+            base_size_pdf.to_str().unwrap(),
+            big_size_pdf.to_str().unwrap(),
+            "--out-dir",
+            out_big.to_str().unwrap(),
+            "--max-diff-ratio",
+            "0.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(big_run.status.code(), Some(1));
+}
+
+#[test]
+fn test_subset_font_prefix_normalized_no_false_positive() {
+    let dir = tempdir().unwrap();
+    let base_pdf = dir.path().join("base_subset.pdf");
+    let gen_pdf = dir.path().join("gen_subset.pdf");
+    let out_dir = dir.path().join("out");
+
+    let lines = rich_text_lines("Subset");
+    write_fixture_pdf(
+        &base_pdf,
+        &[FixturePage::StyledText {
+            lines: styled_lines_uniform(&lines, "ABCDEF+Helvetica", 12.0),
+        }],
+    );
+    write_fixture_pdf(
+        &gen_pdf,
+        &[FixturePage::StyledText {
+            lines: styled_lines_uniform(&lines, "XYZQRS+Helvetica", 12.0),
+        }],
+    );
+
+    let output = Command::new(bin_path())
+        .args([
+            base_pdf.to_str().unwrap(),
+            gen_pdf.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--max-diff-ratio",
+            "0.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: ComparisonReport =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("report.json")).unwrap()).unwrap();
+    assert!(report.passed);
+    assert_eq!(report.pages[0].diff_ratio, 0.0);
+    assert_eq!(
+        report.pages[0]
+            .text_diff
+            .as_ref()
+            .unwrap()
+            .font_changed_words,
+        0
+    );
+}
+
+#[test]
+fn test_font_diff_with_exclude_rules_and_generate_rules() {
+    let dir = tempdir().unwrap();
+    let base_pdf = dir.path().join("base.pdf");
+    let gen_pdf = dir.path().join("gen.pdf");
+    let out_gen = dir.path().join("out_gen");
+    let out_rule = dir.path().join("out_rule");
+    let rules_yaml = dir.path().join("font_rules.yaml");
+
+    let base_lines = rich_text_lines("Doc");
+    let mut gen_styled = styled_lines_uniform(&base_lines, "Helvetica", 12.0);
+    gen_styled[0][0].base_font = "Courier-Bold".to_string();
+
+    write_fixture_pdf(
+        &base_pdf,
+        &[FixturePage::StyledText {
+            lines: styled_lines_uniform(&base_lines, "Helvetica", 12.0),
+        }],
+    );
+    write_fixture_pdf(&gen_pdf, &[FixturePage::StyledText { lines: gen_styled }]);
+
+    let gen_run = Command::new(bin_path())
+        .args([
+            base_pdf.to_str().unwrap(),
+            gen_pdf.to_str().unwrap(),
+            "--out-dir",
+            out_gen.to_str().unwrap(),
+            "--generate-rules",
+            rules_yaml.to_str().unwrap(),
+            "--max-diff-ratio",
+            "0.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(gen_run.status.code(), Some(1));
+    assert!(rules_yaml.is_file());
+
+    let rule_run = Command::new(bin_path())
+        .args([
+            base_pdf.to_str().unwrap(),
+            gen_pdf.to_str().unwrap(),
+            "--out-dir",
+            out_rule.to_str().unwrap(),
+            "--rules",
+            rules_yaml.to_str().unwrap(),
+            "--max-diff-ratio",
+            "0.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rule_run.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&rule_run.stderr)
+    );
+    let report: ComparisonReport =
+        serde_json::from_str(&fs::read_to_string(out_rule.join("report.json")).unwrap()).unwrap();
+    assert!(report.passed);
+    assert_eq!(report.result, ComparisonResult::Rule);
+    assert!(report.pages[0].excluded_diff_detected);
+}
+
+#[test]
+fn test_invalid_font_size_tolerance_exits_2() {
+    let dir = tempdir().unwrap();
+    let pdf = dir.path().join("doc.pdf");
+    write_fixture_pdf(
+        &pdf,
+        &[FixturePage::Text {
+            lines: rich_text_lines("Check"),
+        }],
+    );
+
+    let output = Command::new(bin_path())
+        .args([
+            pdf.to_str().unwrap(),
+            pdf.to_str().unwrap(),
+            "--out-dir",
+            dir.path().join("out").to_str().unwrap(),
+            "--font-size-tolerance",
+            "-0.5",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn test_font_diff_determinism_across_job_counts() {
+    let dir = tempdir().unwrap();
+    let base_pdf = dir.path().join("base.pdf");
+    let gen_pdf = dir.path().join("gen.pdf");
+    let out_j1 = dir.path().join("out_j1");
+    let out_j4 = dir.path().join("out_j4");
+
+    let lines = rich_text_lines("Determinism");
+    write_fixture_pdf(
+        &base_pdf,
+        &[FixturePage::StyledText {
+            lines: styled_lines_uniform(&lines, "Helvetica", 12.0),
+        }],
+    );
+    write_fixture_pdf(
+        &gen_pdf,
+        &[FixturePage::StyledText {
+            lines: styled_lines_uniform(&lines, "Times-Bold", 12.0),
+        }],
+    );
+
+    for (out, jobs) in [(&out_j1, "1"), (&out_j4, "4")] {
+        let res = Command::new(bin_path())
+            .args([
+                base_pdf.to_str().unwrap(),
+                gen_pdf.to_str().unwrap(),
+                "--out-dir",
+                out.to_str().unwrap(),
+                "--html-report",
+                "--jobs",
+                jobs,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(1));
+    }
+
+    assert_eq!(
+        fs::read(out_j1.join("report.json")).unwrap(),
+        fs::read(out_j4.join("report.json")).unwrap()
+    );
+    assert_eq!(
+        fs::read(out_j1.join("report.html")).unwrap(),
+        fs::read(out_j4.join("report.html")).unwrap()
+    );
+    assert_eq!(
+        fs::read(out_j1.join("diffs/page_0001_text_diff.png")).unwrap(),
+        fs::read(out_j4.join("diffs/page_0001_text_diff.png")).unwrap()
+    );
 }

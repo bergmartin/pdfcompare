@@ -7,8 +7,9 @@ use image::{Rgba, RgbaImage};
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::pdf_backend::{is_garbled_char, AppError, PageTextData};
+use crate::pdf_backend::{is_garbled_char, AppError, PageTextData, PageWord};
 use crate::report::{round_f64, BoundingBox, ComparisonReport, PageStatus};
+use crate::text_diff::{fonts_match, FontDiffConfig};
 
 /// Units for exclusion zone coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -651,29 +652,39 @@ pub fn word_is_excluded(word_bbox: &BoundingBox, zones: &[ResolvedZonePt]) -> bo
     false
 }
 
-/// Return `true` if words falling inside the excluded zones differ between baseline and generated pages.
+/// Return `true` if words falling inside the excluded zones differ in text or font between baseline and generated pages.
 pub fn excluded_text_differs(
     raw_base: &PageTextData,
     base_zones: &[ResolvedZonePt],
     raw_gen: &PageTextData,
     gen_zones: &[ResolvedZonePt],
+    font_cfg: &FontDiffConfig,
 ) -> bool {
     if base_zones.is_empty() && gen_zones.is_empty() {
         return false;
     }
-    let base_excl: Vec<&str> = raw_base
+    let base_excl: Vec<&PageWord> = raw_base
         .words
         .iter()
         .filter(|w| word_is_excluded(&w.bbox, base_zones))
-        .map(|w| w.text.as_str())
         .collect();
-    let gen_excl: Vec<&str> = raw_gen
+    let gen_excl: Vec<&PageWord> = raw_gen
         .words
         .iter()
         .filter(|w| word_is_excluded(&w.bbox, gen_zones))
-        .map(|w| w.text.as_str())
         .collect();
-    base_excl != gen_excl
+    if base_excl.len() != gen_excl.len() {
+        return true;
+    }
+    for (bw, gw) in base_excl.iter().zip(gen_excl.iter()) {
+        if bw.text != gw.text {
+            return true;
+        }
+        if font_cfg.enabled && !fonts_match(bw.font.as_ref(), gw.font.as_ref(), font_cfg) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Return a filtered copy of `data` excluding words inside `zones` and recomputing char noise stats.
@@ -1095,7 +1106,7 @@ pub fn write_rules_file(path: &Path, rules: &RulesConfig) -> Result<PathBuf, App
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pdf_backend::PageWord;
+    use crate::report::FontStyle;
 
     #[test]
     fn test_parse_yaml_and_json_rules_both_coord_forms() {
@@ -1314,11 +1325,13 @@ exclude_zones:
                     text: "2026-12-03".to_string(),
                     page_index: 0,
                     bbox: BoundingBox::new(120.0, 30.0, 200.0, 42.0),
+                    font: None,
                 },
                 PageWord {
                     text: "Invoice".to_string(),
                     page_index: 0,
                     bbox: BoundingBox::new(72.0, 100.0, 120.0, 112.0),
+                    font: None,
                 },
             ],
             raw_char_count: 17,
@@ -1329,6 +1342,50 @@ exclude_zones:
         assert_eq!(filtered.words[0].text, "Invoice");
         assert_eq!(filtered.raw_char_count, 7);
         assert_eq!(filtered.garbled_char_count, 0);
+
+        let base_font_excl = PageTextData {
+            page_index: 0,
+            width_pt: 612.0,
+            height_pt: 792.0,
+            words: vec![PageWord {
+                text: "Header".to_string(),
+                page_index: 0,
+                bbox: BoundingBox::new(120.0, 30.0, 200.0, 42.0),
+                font: Some(FontStyle::new("Helvetica", 12.0, false, false)),
+            }],
+            raw_char_count: 6,
+            garbled_char_count: 0,
+        };
+        let gen_font_excl = PageTextData {
+            page_index: 0,
+            width_pt: 612.0,
+            height_pt: 792.0,
+            words: vec![PageWord {
+                text: "Header".to_string(),
+                page_index: 0,
+                bbox: BoundingBox::new(120.0, 30.0, 200.0, 42.0),
+                font: Some(FontStyle::new("Times-Roman", 12.0, false, false)),
+            }],
+            raw_char_count: 6,
+            garbled_char_count: 0,
+        };
+        assert!(excluded_text_differs(
+            &base_font_excl,
+            &zones,
+            &gen_font_excl,
+            &zones,
+            &FontDiffConfig::default(),
+        ));
+        assert!(!excluded_text_differs(
+            &base_font_excl,
+            &zones,
+            &gen_font_excl,
+            &zones,
+            &FontDiffConfig {
+                enabled: false,
+                size_tolerance_pt: 0.25,
+            },
+        ));
     }
 
     #[test]
@@ -1419,6 +1476,7 @@ exclude_zones:
                     inserted_words: 0,
                     deleted_words: 0,
                     replaced_words: 1,
+                    font_changed_words: 0,
                     diffs: Vec::new(),
                     // Two nearby boxes on page 1 header -> merged into one
                     highlight_boxes_baseline: vec![BoundingBox::new(100.0, 20.0, 150.0, 34.0)],
@@ -1475,6 +1533,8 @@ exclude_zones:
             dpi: 72,
             max_diff_ratio: 0.001,
             pixel_threshold: 24,
+            check_fonts: true,
+            font_size_tolerance: 0.25,
             baseline_file: "base.pdf".to_string(),
             generated_file: "gen.pdf".to_string(),
             baseline_page_count: 2,

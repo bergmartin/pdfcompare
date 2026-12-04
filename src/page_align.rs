@@ -394,6 +394,7 @@ mod tests {
                 text: w.to_string(),
                 page_index,
                 bbox: BoundingBox::new(i as f32 * 20.0, 20.0, i as f32 * 20.0 + 18.0, 32.0),
+                font: None,
             })
             .collect();
         let data = PageTextData {

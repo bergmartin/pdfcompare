@@ -25,8 +25,8 @@ use crate::rules::{
     mask_image_zones_white, write_rules_file, ResolvedZonePt, ResolvedZonePx, RulesConfig,
 };
 use crate::text_diff::{
-    diff_words_anchored, evaluate_text_accessibility, render_text_diff_image, select_page_mode,
-    RoutingConfig,
+    diff_words_anchored_with_config, evaluate_text_accessibility, render_text_diff_image,
+    select_page_mode, FontDiffConfig, RoutingConfig,
 };
 
 /// Full configuration for a `pdf-diff-ci` run.
@@ -41,6 +41,7 @@ pub struct Config {
     pub jobs: usize,
     pub pixel_threshold: u8,
     pub routing: RoutingConfig,
+    pub font_diff: FontDiffConfig,
     pub backend: BackendKind,
     pub pdfium_lib: Option<PathBuf>,
     pub html_report: bool,
@@ -93,6 +94,12 @@ impl Config {
             return Err(AppError::InvalidArgs(format!(
                 "--rules-padding must be a finite number >= 0.0, got {}",
                 self.rules_padding
+            )));
+        }
+        if !self.font_diff.size_tolerance_pt.is_finite() || self.font_diff.size_tolerance_pt < 0.0 {
+            return Err(AppError::InvalidArgs(format!(
+                "--font-size-tolerance must be a finite number >= 0.0, got {}",
+                self.font_diff.size_tolerance_pt
             )));
         }
         Ok(())
@@ -241,6 +248,8 @@ pub fn run(config: &Config) -> Result<ComparisonReport, AppError> {
         dpi: config.dpi,
         max_diff_ratio: round_f64(config.max_diff_ratio, 6),
         pixel_threshold: config.pixel_threshold,
+        check_fonts: config.font_diff.enabled,
+        font_size_tolerance: round_f64(config.font_diff.size_tolerance_pt, 4),
         baseline_file: file_basename(&config.baseline),
         generated_file: file_basename(&config.generated),
         baseline_page_count: base_count,
@@ -433,8 +442,13 @@ fn process_aligned_slot(
                 raw_gen_text.height_pt,
                 config.dpi,
             );
-            let excluded_text_diff =
-                excluded_text_differs(&raw_base_text, &base_zones_pt, &raw_gen_text, &gen_zones_pt);
+            let excluded_text_diff = excluded_text_differs(
+                &raw_base_text,
+                &base_zones_pt,
+                &raw_gen_text,
+                &gen_zones_pt,
+                &config.font_diff,
+            );
             let base_text = filter_page_text(&raw_base_text, &base_zones_pt);
             let gen_text = filter_page_text(&raw_gen_text, &gen_zones_pt);
             drop(raw_base_text);
@@ -445,7 +459,11 @@ fn process_aligned_slot(
 
             match mode {
                 PageDiffMode::Text => {
-                    let outcome = diff_words_anchored(&base_text.words, &gen_text.words);
+                    let outcome = diff_words_anchored_with_config(
+                        &base_text.words,
+                        &gen_text.words,
+                        &config.font_diff,
+                    );
                     // Drop word vectors before rendering bitmaps
                     drop(base_text);
                     drop(gen_text);

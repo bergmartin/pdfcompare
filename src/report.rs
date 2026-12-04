@@ -122,13 +122,97 @@ pub struct RoutingMetrics {
     pub reason: String,
 }
 
+/// Normalize a PDF font name by trimming, stripping any leading `/`, and stripping
+/// ISO 32000-1 §9.6.4 6-uppercase-letter subset tags (`ABCDEF+FontName` -> `FontName`).
+pub fn normalize_font_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('/');
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 7 && bytes[6] == b'+' && bytes[..6].iter().all(|b| b.is_ascii_uppercase()) {
+        trimmed[7..].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Return `true` if a normalized font name implies a bold weight.
+pub fn font_name_implies_bold(normalized_name: &str) -> bool {
+    let lower = normalized_name.to_ascii_lowercase();
+    lower.contains("bold")
+        || lower.contains("demi")
+        || lower.contains("heavy")
+        || lower.ends_with("black")
+        || lower.contains("-black")
+        || lower.contains("_black")
+}
+
+/// Return `true` if a normalized font name implies an italic or oblique style.
+pub fn font_name_implies_italic(normalized_name: &str) -> bool {
+    let lower = normalized_name.to_ascii_lowercase();
+    lower.contains("italic")
+        || lower.contains("oblique")
+        || lower.contains("slanted")
+        || lower.ends_with("-it")
+        || lower.ends_with("ital")
+}
+
+fn format_pt_compact(val: f32) -> String {
+    let rounded = round_f32(val.max(0.0), 2);
+    let s = format!("{rounded:.2}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Normalized font attributes extracted for a word or span of words.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FontStyle {
+    pub name: String,
+    pub size_pt: f32,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl FontStyle {
+    pub fn new(name: impl AsRef<str>, size_pt: f32, bold: bool, italic: bool) -> Self {
+        let norm = normalize_font_name(name.as_ref());
+        let implied_bold = font_name_implies_bold(&norm);
+        let implied_italic = font_name_implies_italic(&norm);
+        Self {
+            name: norm,
+            size_pt: round_f32(size_pt.max(0.0), 2),
+            bold: bold || implied_bold,
+            italic: italic || implied_italic,
+        }
+    }
+
+    pub fn display_summary(&self) -> String {
+        let name = if self.name.is_empty() {
+            "<unknown>"
+        } else {
+            self.name.as_str()
+        };
+        let mut out = format!("{name} {}pt", format_pt_compact(self.size_pt));
+        if self.bold {
+            out.push_str(" bold");
+        }
+        if self.italic {
+            out.push_str(" italic");
+        }
+        out
+    }
+}
+
 /// Word diff operation type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum WordDiffOp {
     Insert,
     Delete,
     Replace,
+    FontChange,
 }
 
 /// Exact word-level diff entry with bounding boxes in top-left PDF points.
@@ -139,6 +223,10 @@ pub struct WordDiffEntry {
     pub generated_words: Vec<String>,
     pub baseline_bboxes: Vec<BoundingBox>,
     pub generated_bboxes: Vec<BoundingBox>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_font: Option<FontStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_font: Option<FontStyle>,
 }
 
 /// Summary of word-by-word text diffing on a page pair.
@@ -150,6 +238,8 @@ pub struct TextDiffSummary {
     pub inserted_words: usize,
     pub deleted_words: usize,
     pub replaced_words: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub font_changed_words: usize,
     pub diffs: Vec<WordDiffEntry>,
     pub highlight_boxes_baseline: Vec<BoundingBox>,
     pub highlight_boxes_generated: Vec<BoundingBox>,
@@ -214,6 +304,14 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_font_size_tolerance() -> f64 {
+    0.25
+}
+
 /// Complete report for one aligned slot (matched page pair, inserted page, or deleted page).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageReport {
@@ -265,6 +363,8 @@ pub struct ReportSummary {
     pub pages_exceeding_tolerance: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub pages_with_rule_diffs: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub pages_with_font_diffs: usize,
     pub max_page_diff_ratio: f64,
     pub mean_page_diff_ratio: f64,
 }
@@ -278,6 +378,10 @@ pub struct ComparisonReport {
     pub dpi: u32,
     pub max_diff_ratio: f64,
     pub pixel_threshold: u8,
+    #[serde(default = "default_true")]
+    pub check_fonts: bool,
+    #[serde(default = "default_font_size_tolerance")]
+    pub font_size_tolerance: f64,
     pub baseline_file: String,
     pub generated_file: String,
     pub baseline_page_count: usize,
@@ -313,6 +417,7 @@ impl ComparisonReport {
         let mut pages_with_diffs = 0usize;
         let mut pages_exceeding_tolerance = 0usize;
         let mut pages_with_rule_diffs = 0usize;
+        let mut pages_with_font_diffs = 0usize;
         let mut max_ratio = 0.0f64;
         let mut sum_ratio = 0.0f64;
 
@@ -336,6 +441,12 @@ impl ComparisonReport {
             if p.excluded_diff_detected {
                 pages_with_rule_diffs += 1;
             }
+            if p.text_diff
+                .as_ref()
+                .is_some_and(|td| td.font_changed_words > 0)
+            {
+                pages_with_font_diffs += 1;
+            }
             if p.diff_ratio > max_ratio {
                 max_ratio = p.diff_ratio;
             }
@@ -358,6 +469,7 @@ impl ComparisonReport {
             pages_with_diffs,
             pages_exceeding_tolerance,
             pages_with_rule_diffs,
+            pages_with_font_diffs,
             max_page_diff_ratio: round_f64(max_ratio, 6),
             mean_page_diff_ratio: round_f64(mean_ratio, 6),
         }
@@ -409,8 +521,16 @@ pub fn format_ci_summary(report: &ComparisonReport) -> String {
         report.summary.text_mode_pages,
         report.summary.pixel_mode_pages,
     ));
+    let font_note = if report.summary.pages_with_font_diffs > 0 {
+        format!(
+            " pages_with_font_diffs={}",
+            report.summary.pages_with_font_diffs
+        )
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
-        "  pages_with_diffs={} pages_exceeding_tolerance={} max_page_diff_ratio={:.6}\n",
+        "  pages_with_diffs={} pages_exceeding_tolerance={} max_page_diff_ratio={:.6}{font_note}\n",
         report.summary.pages_with_diffs,
         report.summary.pages_exceeding_tolerance,
         report.summary.max_page_diff_ratio,
@@ -462,6 +582,7 @@ summary { cursor: pointer; color: #0969da; font-size: 0.82rem; }
 .diff-list li { margin-bottom: 3px; }
 .diff-del { background: #ffebe9; color: #82071e; padding: 1px 4px; border-radius: 3px; }
 .diff-ins { background: #dafbe1; color: #116329; padding: 1px 4px; border-radius: 3px; }
+.diff-font { background: #fbefff; color: #6639ba; padding: 1px 4px; border-radius: 3px; }
 .diff-thumb { display: block; margin-top: 6px; max-width: 340px; max-height: 220px; border: 1px solid #d0d7de; border-radius: 4px; background: #ffffff; }
 .muted { color: #57606a; }
 "#;
@@ -674,12 +795,17 @@ pub fn render_html_report(report: &ComparisonReport) -> String {
         (
             "Settings",
             format!(
-                "backend={}, mode={}, dpi={}, tol={:.6}, px_thresh={}",
+                "backend={}, mode={}, dpi={}, tol={:.6}, px_thresh={}, {}",
                 escape_html(&report.backend),
                 mode_label,
                 report.dpi,
                 report.max_diff_ratio,
-                report.pixel_threshold
+                report.pixel_threshold,
+                if report.check_fonts {
+                    format!("fonts=check(±{:.2}pt)", report.font_size_tolerance)
+                } else {
+                    "fonts=ignored".to_string()
+                }
             ),
         ),
         (
@@ -790,15 +916,28 @@ pub fn render_html_report(report: &ComparisonReport) -> String {
 
         let mut details = String::new();
         if let Some(td) = &page.text_diff {
-            let _ = write!(
-                details,
-                "+{} / -{} / ~{} words (base {}, gen {})",
-                td.inserted_words,
-                td.deleted_words,
-                td.replaced_words,
-                td.baseline_word_count,
-                td.generated_word_count
-            );
+            if td.font_changed_words > 0 {
+                let _ = write!(
+                    details,
+                    "+{} / -{} / ~{} words, {} font (base {}, gen {})",
+                    td.inserted_words,
+                    td.deleted_words,
+                    td.replaced_words,
+                    td.font_changed_words,
+                    td.baseline_word_count,
+                    td.generated_word_count
+                );
+            } else {
+                let _ = write!(
+                    details,
+                    "+{} / -{} / ~{} words (base {}, gen {})",
+                    td.inserted_words,
+                    td.deleted_words,
+                    td.replaced_words,
+                    td.baseline_word_count,
+                    td.generated_word_count
+                );
+            }
             if !td.diffs.is_empty() {
                 const MAX_DISPLAY_DIFFS: usize = 50;
                 let _ = write!(
@@ -811,6 +950,7 @@ pub fn render_html_report(report: &ComparisonReport) -> String {
                         WordDiffOp::Insert => "insert",
                         WordDiffOp::Delete => "delete",
                         WordDiffOp::Replace => "replace",
+                        WordDiffOp::FontChange => "font_change",
                     };
                     let base_txt = escape_html(&entry.baseline_words.join(" "));
                     let gen_txt = escape_html(&entry.generated_words.join(" "));
@@ -831,6 +971,24 @@ pub fn render_html_report(report: &ComparisonReport) -> String {
                             let _ = write!(
                                 details,
                                 "<li><strong>{op_name}:</strong> <span class=\"diff-del\">{base_txt}</span> → <span class=\"diff-ins\">{gen_txt}</span></li>"
+                            );
+                        }
+                        WordDiffOp::FontChange => {
+                            let base_font_str = entry
+                                .baseline_font
+                                .as_ref()
+                                .map(FontStyle::display_summary)
+                                .unwrap_or_else(|| "unknown".to_string());
+                            let gen_font_str = entry
+                                .generated_font
+                                .as_ref()
+                                .map(FontStyle::display_summary)
+                                .unwrap_or_else(|| "unknown".to_string());
+                            let base_font_esc = escape_html(&base_font_str);
+                            let gen_font_esc = escape_html(&gen_font_str);
+                            let _ = write!(
+                                details,
+                                "<li><strong>{op_name}:</strong> <span class=\"diff-font\">{base_txt}</span> <span class=\"muted\">({base_font_esc} → {gen_font_esc})</span></li>"
                             );
                         }
                     }
@@ -1018,13 +1176,32 @@ mod tests {
                     inserted_words: 0,
                     deleted_words: 0,
                     replaced_words: 1,
-                    diffs: vec![WordDiffEntry {
-                        op: WordDiffOp::Replace,
-                        baseline_words: vec!["<script>alert(1)</script>".to_string()],
-                        generated_words: vec!["\" onmouseover=\"alert(1)".to_string()],
-                        baseline_bboxes: vec![BoundingBox::new(10.0, 10.0, 40.0, 22.0)],
-                        generated_bboxes: vec![BoundingBox::new(10.0, 10.0, 40.0, 22.0)],
-                    }],
+                    font_changed_words: 1,
+                    diffs: vec![
+                        WordDiffEntry {
+                            op: WordDiffOp::Replace,
+                            baseline_words: vec!["<script>alert(1)</script>".to_string()],
+                            generated_words: vec!["\" onmouseover=\"alert(1)".to_string()],
+                            baseline_bboxes: vec![BoundingBox::new(10.0, 10.0, 40.0, 22.0)],
+                            generated_bboxes: vec![BoundingBox::new(10.0, 10.0, 40.0, 22.0)],
+                            baseline_font: None,
+                            generated_font: None,
+                        },
+                        WordDiffEntry {
+                            op: WordDiffOp::FontChange,
+                            baseline_words: vec!["Total".to_string()],
+                            generated_words: vec!["Total".to_string()],
+                            baseline_bboxes: vec![BoundingBox::new(50.0, 10.0, 80.0, 22.0)],
+                            generated_bboxes: vec![BoundingBox::new(50.0, 10.0, 80.0, 22.0)],
+                            baseline_font: Some(FontStyle::new(
+                                "<script>font</script>",
+                                12.0,
+                                false,
+                                false,
+                            )),
+                            generated_font: Some(FontStyle::new("Times-Bold", 14.0, true, false)),
+                        },
+                    ],
                     highlight_boxes_baseline: vec![BoundingBox::new(10.0, 10.0, 40.0, 22.0)],
                     highlight_boxes_generated: vec![BoundingBox::new(10.0, 10.0, 40.0, 22.0)],
                 }),
@@ -1078,6 +1255,8 @@ mod tests {
             dpi: 150,
             max_diff_ratio: 0.001,
             pixel_threshold: 24,
+            check_fonts: true,
+            font_size_tolerance: 0.25,
             baseline_file: "base<script>alert(1)</script>.pdf".to_string(),
             generated_file: "gen\"onmouseover=alert(1).pdf".to_string(),
             baseline_page_count: 2,
@@ -1101,6 +1280,9 @@ mod tests {
         assert!(!html.contains("<img src=x onerror=alert(1)>"));
         assert!(!html.contains("onmouseover=\"alert"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("&lt;script&gt;font&lt;/script&gt;"));
+        assert!(html.contains("class=\"diff-font\""));
+        assert!(html.contains("Times-Bold 14pt bold"));
         assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
         assert!(html.contains("&quot; onmouseover=&quot;alert(1)"));
         assert!(html.contains("Exclusion Rules"));
@@ -1119,5 +1301,37 @@ mod tests {
         let rule_html = render_html_report(&rule_report);
         assert!(rule_html.contains(r#"<span class="badge badge-rule">RULE</span>"#));
         assert!(!rule_html.contains(r#"<span class="badge badge-fail">FAIL</span>"#));
+    }
+
+    #[test]
+    fn test_normalize_font_name_and_font_style() {
+        assert_eq!(
+            normalize_font_name("/ABCDEF+Helvetica-Bold"),
+            "Helvetica-Bold"
+        );
+        assert_eq!(
+            normalize_font_name("XYZQRS+TimesNewRomanPSMT"),
+            "TimesNewRomanPSMT"
+        );
+        assert_eq!(normalize_font_name("ABCDE+Helvetica"), "ABCDE+Helvetica");
+        assert_eq!(normalize_font_name("abcdef+Helvetica"), "abcdef+Helvetica");
+        assert_eq!(normalize_font_name("ABCDEF+"), "ABCDEF+");
+        assert_eq!(normalize_font_name("  /Arial+Bold  "), "Arial+Bold");
+
+        let bold_italic = FontStyle::new("ABCDEF+Helvetica-BoldOblique", 12.004, false, false);
+        assert_eq!(bold_italic.name, "Helvetica-BoldOblique");
+        assert_eq!(bold_italic.size_pt, 12.0);
+        assert!(bold_italic.bold);
+        assert!(bold_italic.italic);
+        assert_eq!(
+            bold_italic.display_summary(),
+            "Helvetica-BoldOblique 12pt bold italic"
+        );
+
+        let plain = FontStyle::new("Times-Roman", -0.0, false, false);
+        assert_eq!(plain.size_pt.to_bits(), 0.0f32.to_bits());
+        assert!(!plain.bold);
+        assert!(!plain.italic);
+        assert_eq!(plain.display_summary(), "Times-Roman 0pt");
     }
 }
