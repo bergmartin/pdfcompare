@@ -9,8 +9,8 @@ use similar::{capture_diff_slices, Algorithm, DiffOp};
 
 use crate::pdf_backend::{AppError, PageTextData, PageWord};
 use crate::report::{
-    round_f64, BoundingBox, DiffMode, PageDiffMode, RoutingMetrics, TextDiffSummary,
-    WordDiffEntry, WordDiffOp,
+    round_f64, BoundingBox, DiffMode, PageDiffMode, RoutingMetrics, TextDiffSummary, WordDiffEntry,
+    WordDiffOp,
 };
 use crate::rules::ResolvedZonePt;
 
@@ -42,10 +42,7 @@ pub struct TextAccessibility {
 }
 
 /// Evaluate whether a page's text layer is sufficiently dense and clean for Word-by-Word diffing.
-pub fn evaluate_text_accessibility(
-    data: &PageTextData,
-    cfg: &RoutingConfig,
-) -> TextAccessibility {
+pub fn evaluate_text_accessibility(data: &PageTextData, cfg: &RoutingConfig) -> TextAccessibility {
     let word_count = data.words.len();
     let page_area = (f64::from(data.width_pt) * f64::from(data.height_pt)).max(1.0);
     let text_area: f64 = data.words.iter().map(|w| w.bbox.area()).sum();
@@ -68,7 +65,9 @@ pub fn evaluate_text_accessibility(
         let len = chars.len();
         let non_alnum = chars
             .iter()
-            .filter(|c| !c.is_alphanumeric() && !matches!(c, '.' | ',' | '-' | ':' | '/' | '(' | ')'))
+            .filter(|c| {
+                !c.is_alphanumeric() && !matches!(c, '.' | ',' | '-' | ':' | '/' | '(' | ')')
+            })
             .count();
         if len >= 4 && (non_alnum as f64) / (len as f64) > 0.50 {
             noisy_tokens += 1;
@@ -188,9 +187,10 @@ pub fn diff_words_anchored(
     let mut prev_a = 0usize;
     let mut prev_b = 0usize;
 
-    for (anchor_a, anchor_b, anchor_len) in anchors
-        .into_iter()
-        .chain(std::iter::once((base_tokens.len(), gen_tokens.len(), 0)))
+    for (anchor_a, anchor_b, anchor_len) in
+        anchors
+            .into_iter()
+            .chain(std::iter::once((base_tokens.len(), gen_tokens.len(), 0)))
     {
         if prev_a < anchor_a || prev_b < anchor_b {
             diff_segment(
@@ -250,19 +250,13 @@ fn find_monotonic_anchors(a: &[&str], b: &[&str]) -> Vec<(usize, usize, usize)> 
     let mut map_a: BTreeMap<(&str, &str), (usize, usize)> = BTreeMap::new();
     for i in 0..a.len().saturating_sub(1) {
         let key = (a[i], a[i + 1]);
-        map_a
-            .entry(key)
-            .and_modify(|e| e.0 += 1)
-            .or_insert((1, i));
+        map_a.entry(key).and_modify(|e| e.0 += 1).or_insert((1, i));
     }
 
     let mut map_b: BTreeMap<(&str, &str), (usize, usize)> = BTreeMap::new();
     for j in 0..b.len().saturating_sub(1) {
         let key = (b[j], b[j + 1]);
-        map_b
-            .entry(key)
-            .and_modify(|e| e.0 += 1)
-            .or_insert((1, j));
+        map_b.entry(key).and_modify(|e| e.0 += 1).or_insert((1, j));
     }
 
     // Collect unique pairs sorted by `a_idx`.
@@ -641,7 +635,12 @@ pub fn write_deterministic_png(img: &RgbaImage, out_path: &Path) -> Result<(), A
     let writer = BufWriter::new(file);
     let encoder = PngEncoder::new(writer);
     encoder
-        .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgba8.into())
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            ColorType::Rgba8.into(),
+        )
         .map_err(|e| AppError::RenderError {
             page: 0,
             message: format!("Failed to encode PNG '{}': {e}", out_path.display()),

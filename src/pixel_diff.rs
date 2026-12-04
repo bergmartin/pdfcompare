@@ -44,10 +44,8 @@ fn rgba_to_luma(img: &RgbaImage) -> Vec<u8> {
     let raw = img.as_raw();
     let mut luma = Vec::with_capacity((img.width() as usize) * (img.height() as usize));
     for px in raw.as_chunks::<4>().0 {
-        let y = (77u32 * u32::from(px[0])
-            + 150u32 * u32::from(px[1])
-            + 29u32 * u32::from(px[2]))
-            >> 8;
+        let y =
+            (77u32 * u32::from(px[0]) + 150u32 * u32::from(px[1]) + 29u32 * u32::from(px[2])) >> 8;
         luma.push(y as u8);
     }
     luma
@@ -187,7 +185,8 @@ fn eval_rot_shift_sad(
             // Inverse rotation to look up source pixel in generated image
             let sx = cx + gx_base * cos_a + gy_base * sin_a;
             let sy = cy - gx_base * sin_a + gy_base * cos_a;
-            let gv = sample_luma_bilinear(gen_plane.data, gen_plane.width, gen_plane.height, sx, sy);
+            let gv =
+                sample_luma_bilinear(gen_plane.data, gen_plane.width, gen_plane.height, sx, sy);
             let bv = f64::from(base.data[row_b + (x as usize)]);
             sum += (bv - gv).abs();
             cnt += 1;
@@ -224,11 +223,7 @@ fn mask_luma_zones_white(luma: &mut [u8], w: u32, h: u32, zones: &[ResolvedZoneP
 ///
 /// Only accepts non-zero rotation or shift when it improves SAD by at least 5% over `(0, 0, 0.0)`
 /// so genuine content differences do not cause spurious misalignment.
-pub fn estimate_alignment(
-    base_img: &RgbaImage,
-    gen_img: &RgbaImage,
-    dpi: u32,
-) -> PixelAlignment {
+pub fn estimate_alignment(base_img: &RgbaImage, gen_img: &RgbaImage, dpi: u32) -> PixelAlignment {
     estimate_alignment_with_exclusions(base_img, gen_img, dpi, &[])
 }
 
@@ -367,7 +362,11 @@ pub fn estimate_alignment_with_exclusions(
     let est_dx = ((best_sx as f64) * scale).round() as i32;
     let est_dy = ((best_sy as f64) * scale).round() as i32;
     let refine_r = (scale.ceil() as i32 + 2).clamp(3, 6);
-    let refine_stride = if (bw as u64) * (bh as u64) <= 250_000 { 1 } else { 2 };
+    let refine_stride = if (bw as u64) * (bh as u64) <= 250_000 {
+        1
+    } else {
+        2
+    };
 
     let mut best_dx = 0i32;
     let mut best_dy = 0i32;
@@ -440,7 +439,11 @@ pub fn apply_alignment(
     let gw = gen_img.width();
     let gh = gen_img.height();
 
-    if align.dx == 0 && align.dy == 0 && align.rotation_deg.abs() < 0.05 && base_w == gw && base_h == gh
+    if align.dx == 0
+        && align.dy == 0
+        && align.rotation_deg.abs() < 0.05
+        && base_w == gw
+        && base_h == gh
     {
         return (gen_img.clone(), [0, 0, base_w, base_h]);
     }
@@ -473,10 +476,12 @@ pub fn apply_alignment(
     let g_raw = gen_img.as_raw();
     let gw_us = gw as usize;
 
-    let margin_x = (align.dx.unsigned_abs() + ((base_h as f64) * rad.sin().abs()).ceil() as u32 + 2)
-        .min(base_w / 4);
-    let margin_y = (align.dy.unsigned_abs() + ((base_w as f64) * rad.sin().abs()).ceil() as u32 + 2)
-        .min(base_h / 4);
+    let margin_x =
+        (align.dx.unsigned_abs() + ((base_h as f64) * rad.sin().abs()).ceil() as u32 + 2)
+            .min(base_w / 4);
+    let margin_y =
+        (align.dy.unsigned_abs() + ((base_w as f64) * rad.sin().abs()).ceil() as u32 + 2)
+            .min(base_h / 4);
 
     let ox0 = margin_x;
     let oy0 = margin_y;
@@ -789,8 +794,23 @@ pub fn render_pixel_diff_image(
         let y1 = z.y1.min(h);
         fill_rect_alpha(&mut canvas, x0, y0, x1, y1, excl_fill);
         stroke_rect(&mut canvas, x0, y0, x1, y1, 1, excl_border);
-        fill_rect_alpha(&mut canvas, right_off + x0, y0, right_off + x1, y1, excl_fill);
-        stroke_rect(&mut canvas, right_off + x0, y0, right_off + x1, y1, 1, excl_border);
+        fill_rect_alpha(
+            &mut canvas,
+            right_off + x0,
+            y0,
+            right_off + x1,
+            y1,
+            excl_fill,
+        );
+        stroke_rect(
+            &mut canvas,
+            right_off + x0,
+            y0,
+            right_off + x1,
+            y1,
+            1,
+            excl_border,
+        );
     }
 
     let red_border = Rgba([220, 30, 30, 255]);

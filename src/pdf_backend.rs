@@ -144,12 +144,11 @@ impl PdfEngine {
             source,
         })?;
 
-        let base_doc = PdfDocument::from_bytes(baseline_bytes.clone()).map_err(|e| {
-            AppError::InvalidPdf {
+        let base_doc =
+            PdfDocument::from_bytes(baseline_bytes.clone()).map_err(|e| AppError::InvalidPdf {
                 path: baseline_path.to_path_buf(),
                 message: e.to_string(),
-            }
-        })?;
+            })?;
         let baseline_pages = base_doc.page_count().map_err(|e| AppError::InvalidPdf {
             path: baseline_path.to_path_buf(),
             message: e.to_string(),
@@ -161,12 +160,11 @@ impl PdfEngine {
             });
         }
 
-        let gen_doc = PdfDocument::from_bytes(generated_bytes.clone()).map_err(|e| {
-            AppError::InvalidPdf {
+        let gen_doc =
+            PdfDocument::from_bytes(generated_bytes.clone()).map_err(|e| AppError::InvalidPdf {
                 path: generated_path.to_path_buf(),
                 message: e.to_string(),
-            }
-        })?;
+            })?;
         let generated_pages = gen_doc.page_count().map_err(|e| AppError::InvalidPdf {
             path: generated_path.to_path_buf(),
             message: e.to_string(),
@@ -263,18 +261,20 @@ impl PdfEngine {
                 baseline_path,
                 generated_path,
             } => {
-                let baseline = PdfDocument::from_bytes((**baseline_bytes).clone()).map_err(
-                    |e| AppError::InvalidPdf {
-                        path: baseline_path.clone(),
-                        message: e.to_string(),
-                    },
-                )?;
-                let generated = PdfDocument::from_bytes((**generated_bytes).clone()).map_err(
-                    |e| AppError::InvalidPdf {
-                        path: generated_path.clone(),
-                        message: e.to_string(),
-                    },
-                )?;
+                let baseline =
+                    PdfDocument::from_bytes((**baseline_bytes).clone()).map_err(|e| {
+                        AppError::InvalidPdf {
+                            path: baseline_path.clone(),
+                            message: e.to_string(),
+                        }
+                    })?;
+                let generated =
+                    PdfDocument::from_bytes((**generated_bytes).clone()).map_err(|e| {
+                        AppError::InvalidPdf {
+                            path: generated_path.clone(),
+                            message: e.to_string(),
+                        }
+                    })?;
                 Ok(WorkerSession::PdfOxide {
                     baseline: Box::new(baseline),
                     generated: Box::new(generated),
@@ -521,7 +521,11 @@ fn extract_text_pdf_oxide(
                 bbox: BoundingBox::new(x0, y0, x1, y1),
             });
         } else {
-            let total_chars: usize = parts.iter().map(|p| p.chars().count()).sum::<usize>().max(1);
+            let total_chars: usize = parts
+                .iter()
+                .map(|p| p.chars().count())
+                .sum::<usize>()
+                .max(1);
             let box_w = (x1 - x0).max(0.0);
             let mut cursor_chars = 0usize;
             for part in parts {
@@ -643,21 +647,20 @@ fn extract_text_pdfium(
     let mut prev_y_mid: Option<f32> = None;
     let mut prev_font_size: f32 = 12.0;
 
-    let flush_word = |words: &mut Vec<PageWord>,
-                      cur_word: &mut String,
-                      cur_bbox: &mut Option<BoundingBox>| {
-        if !cur_word.is_empty() {
-            if let Some(bbox) = cur_bbox.take() {
-                words.push(PageWord {
-                    text: std::mem::take(cur_word),
-                    page_index,
-                    bbox,
-                });
-            } else {
-                cur_word.clear();
+    let flush_word =
+        |words: &mut Vec<PageWord>, cur_word: &mut String, cur_bbox: &mut Option<BoundingBox>| {
+            if !cur_word.is_empty() {
+                if let Some(bbox) = cur_bbox.take() {
+                    words.push(PageWord {
+                        text: std::mem::take(cur_word),
+                        page_index,
+                        bbox,
+                    });
+                } else {
+                    cur_word.clear();
+                }
             }
-        }
-    };
+        };
 
     for ch in text.chars().iter() {
         let Some(c) = ch.unicode_char() else {

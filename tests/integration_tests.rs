@@ -105,8 +105,7 @@ fn test_modified_text_pdf_exit_1_and_tolerance_exit_0() {
     assert_eq!(strict.status.code(), Some(1));
 
     let report: ComparisonReport =
-        serde_json::from_str(&fs::read_to_string(out_strict.join("report.json")).unwrap())
-            .unwrap();
+        serde_json::from_str(&fs::read_to_string(out_strict.join("report.json")).unwrap()).unwrap();
     assert!(!report.passed);
     assert_eq!(report.pages[0].mode, PageDiffMode::Text);
     let td = report.pages[0].text_diff.as_ref().unwrap();
@@ -521,10 +520,7 @@ fn test_error_exit_code_2() {
 
     // 2. Corrupt PDF
     let corrupt = Command::new(bin_path())
-        .args([
-            valid_pdf.to_str().unwrap(),
-            corrupt_pdf.to_str().unwrap(),
-        ])
+        .args([valid_pdf.to_str().unwrap(), corrupt_pdf.to_str().unwrap()])
         .output()
         .unwrap();
     assert_eq!(corrupt.status.code(), Some(2));
@@ -556,7 +552,10 @@ fn test_error_exit_code_2() {
             "--backend",
             "pdfium",
             "--pdfium-lib",
-            dir.path().join("nonexistent_libpdfium.so").to_str().unwrap(),
+            dir.path()
+                .join("nonexistent_libpdfium.so")
+                .to_str()
+                .unwrap(),
         ])
         .output()
         .unwrap();
@@ -586,7 +585,8 @@ fn test_html_report_option_table_xss_and_determinism() {
     let mut base_lines = rich_text_lines("HtmlReport");
     base_lines.push("Special token alpha_word appears safely in baseline document.".to_string());
     let mut gen_lines = rich_text_lines("HtmlReport");
-    gen_lines.push("Special token <tag>&\"quote\" appears safely in generated document.".to_string());
+    gen_lines
+        .push("Special token <tag>&\"quote\" appears safely in generated document.".to_string());
 
     write_fixture_pdf(
         &base_pdf,
@@ -791,7 +791,11 @@ exclude_zones:
     assert_eq!(fail_report.pages[0].result, ComparisonResult::Fail);
     assert!(fail_report.pages[0].excluded_diff_detected);
     assert_eq!(
-        fail_report.pages[0].text_diff.as_ref().unwrap().replaced_words,
+        fail_report.pages[0]
+            .text_diff
+            .as_ref()
+            .unwrap()
+            .replaced_words,
         1
     );
     let img_rel = fail_report.pages[0].diff_image.as_ref().unwrap();
@@ -899,7 +903,14 @@ fn test_rules_json_excludes_pixel_zone() {
     assert!(pass_report.pages[0].excluded_diff_detected);
     assert_eq!(pass_report.rules_file.as_deref(), Some("rules.json"));
     assert_eq!(pass_report.pages[0].mode, PageDiffMode::Pixel);
-    assert_eq!(pass_report.pages[0].pixel_diff.as_ref().unwrap().changed_pixels, 0);
+    assert_eq!(
+        pass_report.pages[0]
+            .pixel_diff
+            .as_ref()
+            .unwrap()
+            .changed_pixels,
+        0
+    );
     assert_eq!(pass_report.pages[0].excluded_zones.len(), 1);
 
     // Additional change outside excluded zone -> exit 1
@@ -924,7 +935,14 @@ fn test_rules_json_excludes_pixel_zone() {
     let fail_report: ComparisonReport =
         serde_json::from_str(&fs::read_to_string(out_fail.join("report.json")).unwrap()).unwrap();
     assert!(!fail_report.passed);
-    assert!(fail_report.pages[0].pixel_diff.as_ref().unwrap().changed_pixels > 0);
+    assert!(
+        fail_report.pages[0]
+            .pixel_diff
+            .as_ref()
+            .unwrap()
+            .changed_pixels
+            > 0
+    );
     let img_rel = fail_report.pages[0].diff_image.as_ref().unwrap();
     assert!(out_fail.join(img_rel).is_file());
 }
@@ -1303,7 +1321,14 @@ fn test_generate_rules_yaml_and_json_roundtrip_text_and_pixel() {
     assert_eq!(px_second.status.code(), Some(0));
     let p2_report: ComparisonReport =
         serde_json::from_str(&fs::read_to_string(out_p2.join("report.json")).unwrap()).unwrap();
-    assert_eq!(p2_report.pages[0].pixel_diff.as_ref().unwrap().changed_pixels, 0);
+    assert_eq!(
+        p2_report.pages[0]
+            .pixel_diff
+            .as_ref()
+            .unwrap()
+            .changed_pixels,
+        0
+    );
 
     // Iterative merge: keep starter.json rule and add the newly introduced diff
     let px_merge = Command::new(bin_path())

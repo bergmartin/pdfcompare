@@ -66,7 +66,9 @@ impl PageSelector {
             PageSelector::Even => one_based.is_multiple_of(2),
             PageSelector::Page(p) => one_based == *p,
             PageSelector::Range(start, end) => one_based >= *start && one_based <= *end,
-            PageSelector::List(items) => items.iter().any(|item| item.matches(page_index, page_count)),
+            PageSelector::List(items) => items
+                .iter()
+                .any(|item| item.matches(page_index, page_count)),
         }
     }
 
@@ -95,7 +97,9 @@ impl PageSelector {
                 .parse::<usize>()
                 .map_err(|_| format!("invalid page range '{trimmed}'"))?;
             if start == 0 || end == 0 {
-                return Err(format!("page numbers are 1-based and must be >= 1 in '{trimmed}'"));
+                return Err(format!(
+                    "page numbers are 1-based and must be >= 1 in '{trimmed}'"
+                ));
             }
             if start > end {
                 return Err(format!(
@@ -194,7 +198,8 @@ impl<'de> Deserialize<'de> for PageSelector {
             where
                 E: de::Error,
             {
-                let page = usize::try_from(v).map_err(|_| de::Error::custom("page index overflow"))?;
+                let page =
+                    usize::try_from(v).map_err(|_| de::Error::custom("page index overflow"))?;
                 if page == 0 {
                     return Err(de::Error::custom(
                         "page numbers are 1-based and must be >= 1 (got 0)",
@@ -385,7 +390,9 @@ pub fn parse_rules_str(input: &str, format: RulesFormat) -> Result<RulesConfig, 
 
     if let Some(version) = raw.version {
         if version != 1 {
-            return Err(format!("unsupported rules schema version {version} (expected 1)"));
+            return Err(format!(
+                "unsupported rules schema version {version} (expected 1)"
+            ));
         }
     }
 
@@ -405,8 +412,7 @@ pub fn parse_rules_str(input: &str, format: RulesFormat) -> Result<RulesConfig, 
         let pages = z.pages.unwrap_or_default();
 
         let has_bounds = z.x0.is_some() || z.y0.is_some() || z.x1.is_some() || z.y1.is_some();
-        let has_rect =
-            z.x.is_some() || z.y.is_some() || z.width.is_some() || z.height.is_some();
+        let has_rect = z.x.is_some() || z.y.is_some() || z.width.is_some() || z.height.is_some();
 
         if has_bounds && has_rect {
             return Err(format!(
@@ -826,7 +832,10 @@ fn merge_page_rects(mut rects: Vec<RectF64>, merge_gap: f64) -> Vec<RectF64> {
         let mut next: Vec<RectF64> = Vec::with_capacity(rects.len());
         let mut merged_any = false;
         for r in rects {
-            if let Some(target) = next.iter_mut().find(|existing| existing.overlaps_or_close(r, merge_gap)) {
+            if let Some(target) = next
+                .iter_mut()
+                .find(|existing| existing.overlaps_or_close(r, merge_gap))
+            {
                 *target = target.union(r);
                 merged_any = true;
             } else {
@@ -1253,10 +1262,7 @@ exclude_zones:
         // Bottom-left [36..72] on 792pt page => top-left [720..756]
         assert_eq!(pts[0].bbox, BoundingBox::new(72.0, 720.0, 200.0, 756.0));
         // 10%, 20%, +50%, +10% of 612x792
-        assert_eq!(
-            pts[1].bbox,
-            BoundingBox::new(61.2, 158.4, 367.2, 237.6)
-        );
+        assert_eq!(pts[1].bbox, BoundingBox::new(61.2, 158.4, 367.2, 237.6));
         // 150px x 75px at 150 DPI => 72pt x 36pt
         assert_eq!(pts[2].bbox, BoundingBox::new(0.0, 0.0, 72.0, 36.0));
 

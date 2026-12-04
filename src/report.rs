@@ -238,7 +238,10 @@ pub struct PageReport {
 }
 
 impl PageReport {
-    pub fn compute_result(exceeds_tolerance: bool, excluded_diff_detected: bool) -> ComparisonResult {
+    pub fn compute_result(
+        exceeds_tolerance: bool,
+        excluded_diff_detected: bool,
+    ) -> ComparisonResult {
         if exceeds_tolerance {
             ComparisonResult::Fail
         } else if excluded_diff_detected {

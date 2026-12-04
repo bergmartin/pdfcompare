@@ -163,8 +163,22 @@ pub fn run(config: &Config) -> Result<ComparisonReport, AppError> {
     let any_non_text = base_fps.iter().any(|f| !f.has_accessible_text)
         || gen_fps.iter().any(|f| !f.has_accessible_text);
     if any_non_text {
-        populate_thumbnails(&pool, &engine, DocSide::Baseline, &mut base_fps, batch_size, &rules)?;
-        populate_thumbnails(&pool, &engine, DocSide::Generated, &mut gen_fps, batch_size, &rules)?;
+        populate_thumbnails(
+            &pool,
+            &engine,
+            DocSide::Baseline,
+            &mut base_fps,
+            batch_size,
+            &rules,
+        )?;
+        populate_thumbnails(
+            &pool,
+            &engine,
+            DocSide::Generated,
+            &mut gen_fps,
+            batch_size,
+            &rules,
+        )?;
     }
 
     // Align pages across insertions/deletions before per-page diffing.
@@ -419,12 +433,8 @@ fn process_aligned_slot(
                 raw_gen_text.height_pt,
                 config.dpi,
             );
-            let excluded_text_diff = excluded_text_differs(
-                &raw_base_text,
-                &base_zones_pt,
-                &raw_gen_text,
-                &gen_zones_pt,
-            );
+            let excluded_text_diff =
+                excluded_text_differs(&raw_base_text, &base_zones_pt, &raw_gen_text, &gen_zones_pt);
             let base_text = filter_page_text(&raw_base_text, &base_zones_pt);
             let gen_text = filter_page_text(&raw_gen_text, &gen_zones_pt);
             drop(raw_base_text);
@@ -493,10 +503,8 @@ fn process_aligned_slot(
                     drop(base_zones_pt);
                     drop(gen_zones_pt);
 
-                    let base_img =
-                        session.render_page(DocSide::Baseline, base_idx, config.dpi)?;
-                    let gen_img =
-                        session.render_page(DocSide::Generated, gen_idx, config.dpi)?;
+                    let base_img = session.render_page(DocSide::Baseline, base_idx, config.dpi)?;
+                    let gen_img = session.render_page(DocSide::Generated, gen_idx, config.dpi)?;
 
                     let base_zones_px = rules.resolve_for_page_px(
                         base_idx,

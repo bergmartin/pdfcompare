@@ -193,7 +193,10 @@ pub struct AlignedPair {
 
 /// Align pages between baseline and generated documents using fast O(N) check
 /// followed by banded Needleman-Wunsch dynamic programming (`O(N * band)`).
-pub fn align_pages(baseline: &[PageFingerprint], generated: &[PageFingerprint]) -> Vec<AlignedPair> {
+pub fn align_pages(
+    baseline: &[PageFingerprint],
+    generated: &[PageFingerprint],
+) -> Vec<AlignedPair> {
     let n = baseline.len();
     let m = generated.len();
 

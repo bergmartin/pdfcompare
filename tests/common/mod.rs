@@ -126,8 +126,11 @@ pub fn build_fixture_pdf_bytes(pages: &[FixturePage]) -> Vec<u8> {
         .join(" ");
 
     let catalog_obj = format!("<< /Type /Catalog /Pages {pages_id} 0 R >>").into_bytes();
-    let pages_obj =
-        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", page_ids.len()).into_bytes();
+    let pages_obj = format!(
+        "<< /Type /Pages /Kids [{kids}] /Count {} >>",
+        page_ids.len()
+    )
+    .into_bytes();
     let font_obj = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec();
 
     objects.push((catalog_id, catalog_obj));
